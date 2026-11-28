@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -595,8 +596,24 @@ func (r *Runner) setState(s agents.SessionState, reason string, b *agents.Blocke
 	if r.state == s && reason == r.lastReason() {
 		return
 	}
+	if !agents.CanTransition(r.state, s) {
+		r.illegalTransition(r.state, s)
+	}
 	r.state = s
 	r.record(agents.TypeSessionStatus, agents.SessionStatus{State: s, Reason: reason, Blocked: b})
+}
+
+// strictTransitions makes an illegal lifecycle move panic. Tests enable it so every
+// scenario validates agents.CanTransition; production logs and applies the move
+// so a gap in the table cannot wedge a live session.
+var strictTransitions bool
+
+func (r *Runner) illegalTransition(from, to agents.SessionState) {
+	if strictTransitions {
+		panic(fmt.Sprintf("illegal session transition %s -> %s", from, to))
+	}
+	r.log.Error().Str("session", r.id).Str("from", string(from)).Str("to", string(to)).
+		Msg("illegal session state transition")
 }
 
 func (r *Runner) lastReason() string {

@@ -283,6 +283,29 @@ iPhone/Mac client. Read these before touching it:
 
 ---
 
+## Architectural Guardrails (run before every commit)
+
+```bash
+make arch          # go-arch-lint: package layering (.go-arch-lint.yml)
+make sqlc-check    # generated audit queries match internal/store/storedb/
+make vet && make lint && make test
+```
+
+- **Layering:** `.go-arch-lint.yml` is the source of truth. A new cross-package import that
+  `make arch` rejects means the design is wrong, not the config. Do not add an allow entry or
+  new `TODO(arch-debt)` without asking. Test files are excluded from the check.
+- **Audit SQL:** edit `internal/store/storedb/schema.sql` and `queries/audit.sql`, then
+  `make sqlc`. Never hand-edit generated files. The runtime DDL in `audit.go` must match
+  `schema.sql` (`TestAuditSchemaMatchesSQLC`).
+- **Session lifecycle:** legal agent session state moves live in one table,
+  `internal/agents/state.go` (`CanTransition`). Changing when or how a session changes state
+  means updating that table and `state_test.go`. Runner tests run with strict transitions
+  and panic on an illegal move; production logs it and applies the move.
+- **Intentionally untyped:** MCP tool args, script payloads and CloudEvent `data` are
+  `map[string]any` on purpose. Do not introduce generated types for them.
+
+---
+
 ## Development Process (any agent or human)
 
 1. Read this file, `docs/GLOSSARY.md`, and the relevant plan before starting.
