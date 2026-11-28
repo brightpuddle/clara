@@ -23,6 +23,8 @@ import (
 	"github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/experimental"
 
+	"github.com/brightpuddle/clara/internal/store/storedb"
+
 	// Side-effect import: loads the ncruces SQLite WASM build with sqlite-vec.
 	_ "github.com/asg017/sqlite-vec-go-bindings/ncruces"
 	"github.com/ncruces/go-sqlite3"
@@ -39,8 +41,9 @@ func init() {
 }
 
 type Store struct {
-	db  *sql.DB
-	log zerolog.Logger
+	db      *sql.DB
+	queries *storedb.Queries
+	log     zerolog.Logger
 }
 
 type RunState struct {
@@ -94,7 +97,7 @@ func Open(dbPath string, log zerolog.Logger) (*Store, error) {
 		return nil, errors.Wrap(err, "open sqlite database")
 	}
 
-	s := &Store{db: db, log: log.With().Str("component", "store").Logger()}
+	s := &Store{db: db, queries: storedb.New(db), log: log.With().Str("component", "store").Logger()}
 
 	if err := s.migrate(); err != nil {
 		db.Close()

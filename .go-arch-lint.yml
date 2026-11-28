@@ -54,6 +54,7 @@ components:
   registry:     { in: internal/registry }
   config:       { in: internal/config }
   store:        { in: internal/store }
+  storedb:      { in: internal/store/storedb }
   loghub:       { in: internal/loghub }
   ringbuf:      { in: internal/ringbuf }
   builtin-clara: { in: internal/builtin/clara }
@@ -133,6 +134,10 @@ deps:
     mayDependOn: [store, supervisor]
   auth:
     mayDependOn: [store]
+  store:
+    mayDependOn: [storedb]
+  storedb:
+    anyVendorDeps: true
   server:
     mayDependOn: [config, registry]
   typestub:

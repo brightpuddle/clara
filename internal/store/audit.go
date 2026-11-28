@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+
+	"github.com/brightpuddle/clara/internal/store/storedb"
 )
 
 // TriggerRunRecord represents a persisted trigger execution.
@@ -131,74 +133,69 @@ func (s *Store) migrateTriggerRunLinks() error {
 	return errors.Wrap(err, "index trigger_runs.parent_run_id")
 }
 
-const triggerRunColumns = `id, trigger_id, trigger_type, status, exit_code,
-	stdout, stderr, error, event_data, event_id, parent_run_id, session_id, receipt,
-	started_at, finished_at, duration_ms`
+func triggerRunFromRow(r storedb.TriggerRun) TriggerRunRecord {
+	return TriggerRunRecord{
+		ID:          r.ID,
+		TriggerID:   r.TriggerID,
+		TriggerType: r.TriggerType,
+		Status:      r.Status,
+		ExitCode:    int(r.ExitCode),
+		Stdout:      r.Stdout,
+		Stderr:      r.Stderr,
+		Error:       r.Error,
+		EventData:   r.EventData,
+		EventID:     r.EventID,
+		ParentRunID: r.ParentRunID,
+		SessionID:   r.SessionID,
+		Receipt:     r.Receipt,
+		StartedAt:   time.UnixMilli(r.StartedAt),
+		FinishedAt:  time.UnixMilli(r.FinishedAt),
+		DurationMs:  r.DurationMs,
+	}
+}
 
-// triggerRunSummaryColumns is triggerRunColumns without the bulky output columns.
-const triggerRunSummaryColumns = `id, trigger_id, trigger_type, status, exit_code,
-	'', '', error, '', event_id, parent_run_id, session_id, receipt,
-	started_at, finished_at, duration_ms`
-
-type rowScanner interface{ Scan(dest ...any) error }
-
-func scanTriggerRun(sc rowScanner) (TriggerRunRecord, error) {
-	var r TriggerRunRecord
-	var startedAtMs, finishedAtMs int64
-	err := sc.Scan(
-		&r.ID, &r.TriggerID, &r.TriggerType, &r.Status, &r.ExitCode,
-		&r.Stdout, &r.Stderr, &r.Error, &r.EventData,
-		&r.EventID, &r.ParentRunID, &r.SessionID, &r.Receipt,
-		&startedAtMs, &finishedAtMs, &r.DurationMs,
-	)
-	r.StartedAt = time.UnixMilli(startedAtMs)
-	r.FinishedAt = time.UnixMilli(finishedAtMs)
-	return r, err
+func triggerRunsFromRows(rows []storedb.TriggerRun) []TriggerRunRecord {
+	var out []TriggerRunRecord
+	for _, r := range rows {
+		out = append(out, triggerRunFromRow(r))
+	}
+	return out
 }
 
 // RecordTriggerRun persists or updates a run record. On update, link fields and
 // receipt are only overwritten by non-empty values.
 func (s *Store) RecordTriggerRun(ctx context.Context, r TriggerRunRecord) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO trigger_runs (`+triggerRunColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET
-			status = excluded.status,
-			exit_code = excluded.exit_code,
-			stdout = excluded.stdout,
-			stderr = excluded.stderr,
-			error = excluded.error,
-			event_id = CASE WHEN excluded.event_id != '' THEN excluded.event_id ELSE event_id END,
-			parent_run_id = CASE WHEN excluded.parent_run_id != ''
-				THEN excluded.parent_run_id ELSE parent_run_id END,
-			session_id = CASE WHEN excluded.session_id != ''
-				THEN excluded.session_id ELSE session_id END,
-			receipt = CASE WHEN excluded.receipt != '' THEN excluded.receipt ELSE receipt END,
-			finished_at = excluded.finished_at,
-			duration_ms = excluded.duration_ms
-	`,
-		r.ID, r.TriggerID, r.TriggerType, r.Status, r.ExitCode,
-		r.Stdout, r.Stderr, r.Error, r.EventData,
-		r.EventID, r.ParentRunID, r.SessionID, r.Receipt,
-		r.StartedAt.UnixMilli(), r.FinishedAt.UnixMilli(), r.DurationMs,
-	)
-	if err != nil {
-		return errors.Wrap(err, "record trigger run")
-	}
-	return nil
+	err := s.queries.UpsertTriggerRun(ctx, storedb.UpsertTriggerRunParams{
+		ID:          r.ID,
+		TriggerID:   r.TriggerID,
+		TriggerType: r.TriggerType,
+		Status:      r.Status,
+		ExitCode:    int64(r.ExitCode),
+		Stdout:      r.Stdout,
+		Stderr:      r.Stderr,
+		Error:       r.Error,
+		EventData:   r.EventData,
+		EventID:     r.EventID,
+		ParentRunID: r.ParentRunID,
+		SessionID:   r.SessionID,
+		Receipt:     r.Receipt,
+		StartedAt:   r.StartedAt.UnixMilli(),
+		FinishedAt:  r.FinishedAt.UnixMilli(),
+		DurationMs:  r.DurationMs,
+	})
+	return errors.Wrap(err, "record trigger run")
 }
 
 // GetTriggerRun retrieves a single trigger run by ID.
 func (s *Store) GetTriggerRun(ctx context.Context, id string) (*TriggerRunRecord, error) {
-	row := s.db.QueryRowContext(ctx,
-		`SELECT `+triggerRunColumns+` FROM trigger_runs WHERE id = ?`, id)
-	r, err := scanTriggerRun(row)
+	row, err := s.queries.GetTriggerRun(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, errors.Wrap(err, "get trigger run")
 	}
+	r := triggerRunFromRow(row)
 	return &r, nil
 }
 
@@ -209,15 +206,14 @@ func (s *Store) ListTriggerRuns(
 	if limit <= 0 {
 		limit = 50
 	}
-	q := `SELECT ` + triggerRunColumns + ` FROM trigger_runs`
-	args := []any{}
-	if triggerID != "" {
-		q += ` WHERE trigger_id = ?`
-		args = append(args, triggerID)
+	rows, err := s.queries.ListTriggerRuns(ctx, storedb.ListTriggerRunsParams{
+		TriggerID: triggerID,
+		RowLimit:  int64(limit),
+	})
+	if err != nil {
+		return nil, errors.Wrap(err, "query trigger runs")
 	}
-	q += ` ORDER BY started_at DESC LIMIT ?`
-	args = append(args, limit)
-	return s.queryTriggerRuns(ctx, q, args...)
+	return triggerRunsFromRows(rows), nil
 }
 
 // ListRunSummariesSince returns runs started at or after since, newest first, without
@@ -225,52 +221,53 @@ func (s *Store) ListTriggerRuns(
 func (s *Store) ListRunSummariesSince(
 	ctx context.Context, since time.Time,
 ) ([]TriggerRunRecord, error) {
-	return s.queryTriggerRuns(ctx,
-		`SELECT `+triggerRunSummaryColumns+` FROM trigger_runs
-		 WHERE started_at >= ? ORDER BY started_at DESC`, since.UnixMilli())
+	rows, err := s.queries.ListRunSummariesSince(ctx, since.UnixMilli())
+	if err != nil {
+		return nil, errors.Wrap(err, "query trigger runs")
+	}
+	var out []TriggerRunRecord
+	for _, r := range rows {
+		out = append(out, TriggerRunRecord{
+			ID:          r.ID,
+			TriggerID:   r.TriggerID,
+			TriggerType: r.TriggerType,
+			Status:      r.Status,
+			ExitCode:    int(r.ExitCode),
+			Error:       r.Error,
+			EventID:     r.EventID,
+			ParentRunID: r.ParentRunID,
+			SessionID:   r.SessionID,
+			Receipt:     r.Receipt,
+			StartedAt:   time.UnixMilli(r.StartedAt),
+			FinishedAt:  time.UnixMilli(r.FinishedAt),
+			DurationMs:  r.DurationMs,
+		})
+	}
+	return out, nil
 }
 
 // ListChildRuns returns runs started by the given parent run, oldest first.
 func (s *Store) ListChildRuns(ctx context.Context, parentID string) ([]TriggerRunRecord, error) {
-	return s.queryTriggerRuns(ctx,
-		`SELECT `+triggerRunColumns+` FROM trigger_runs
-		 WHERE parent_run_id = ? ORDER BY started_at ASC`, parentID)
-}
-
-func (s *Store) queryTriggerRuns(
-	ctx context.Context, q string, args ...any,
-) ([]TriggerRunRecord, error) {
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.queries.ListChildRuns(ctx, parentID)
 	if err != nil {
 		return nil, errors.Wrap(err, "query trigger runs")
 	}
-	defer rows.Close()
-
-	var records []TriggerRunRecord
-	for rows.Next() {
-		r, err := scanTriggerRun(rows)
-		if err != nil {
-			return nil, errors.Wrap(err, "scan trigger run")
-		}
-		records = append(records, r)
-	}
-	return records, rows.Err()
+	return triggerRunsFromRows(rows), nil
 }
 
 // RecordToolCall records an MCP tool execution.
 func (s *Store) RecordToolCall(ctx context.Context, call ToolCallRecord) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO tool_calls (
-			id, run_id, tool_name, input_json, output_json, error, duration_ms, called_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`,
-		call.ID, call.RunID, call.ToolName, call.InputJSON,
-		call.OutputJSON, call.Error, call.DurationMs, call.CalledAt.UnixMilli(),
-	)
-	if err != nil {
-		return errors.Wrap(err, "record tool call")
-	}
-	return nil
+	err := s.queries.InsertToolCall(ctx, storedb.InsertToolCallParams{
+		ID:         call.ID,
+		RunID:      call.RunID,
+		ToolName:   call.ToolName,
+		InputJson:  call.InputJSON,
+		OutputJson: call.OutputJSON,
+		Error:      call.Error,
+		DurationMs: call.DurationMs,
+		CalledAt:   call.CalledAt.UnixMilli(),
+	})
+	return errors.Wrap(err, "record tool call")
 }
 
 // ListToolCalls returns recent tool calls.
@@ -278,47 +275,27 @@ func (s *Store) ListToolCalls(ctx context.Context, limit int, runID string) ([]T
 	if limit <= 0 {
 		limit = 50
 	}
-
-	var rows *sql.Rows
-	var err error
-
-	if runID != "" {
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, run_id, tool_name, input_json, output_json, error, duration_ms, called_at
-			FROM tool_calls
-			WHERE run_id = ?
-			ORDER BY called_at DESC
-			LIMIT ?
-		`, runID, limit)
-	} else {
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, run_id, tool_name, input_json, output_json, error, duration_ms, called_at
-			FROM tool_calls
-			ORDER BY called_at DESC
-			LIMIT ?
-		`, limit)
-	}
-
+	rows, err := s.queries.ListToolCalls(ctx, storedb.ListToolCallsParams{
+		RunID:    runID,
+		RowLimit: int64(limit),
+	})
 	if err != nil {
 		return nil, errors.Wrap(err, "list tool calls")
 	}
-	defer rows.Close()
-
 	var records []ToolCallRecord
-	for rows.Next() {
-		var c ToolCallRecord
-		var calledAtMs int64
-		if err := rows.Scan(
-			&c.ID, &c.RunID, &c.ToolName, &c.InputJSON,
-			&c.OutputJSON, &c.Error, &c.DurationMs, &calledAtMs,
-		); err != nil {
-			return nil, errors.Wrap(err, "scan tool call")
-		}
-		c.CalledAt = time.UnixMilli(calledAtMs)
-		records = append(records, c)
+	for _, c := range rows {
+		records = append(records, ToolCallRecord{
+			ID:         c.ID,
+			RunID:      c.RunID,
+			ToolName:   c.ToolName,
+			InputJSON:  c.InputJson,
+			OutputJSON: c.OutputJson,
+			Error:      c.Error,
+			DurationMs: c.DurationMs,
+			CalledAt:   time.UnixMilli(c.CalledAt),
+		})
 	}
-
-	return records, rows.Err()
+	return records, nil
 }
 
 // ActivitySampleRecord represents a captured snapshot of active user activity on macOS.
@@ -333,56 +310,47 @@ type ActivitySampleRecord struct {
 
 // RecordActivitySample persists a desktop activity sample.
 func (s *Store) RecordActivitySample(ctx context.Context, sample ActivitySampleRecord) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO activity_samples (id, app_name, window_title, idle_secs, metadata, sampled_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`, sample.ID, sample.AppName, sample.WindowTitle, sample.IdleSecs, sample.Metadata, sample.SampledAt.UnixMilli())
-	if err != nil {
-		return errors.Wrap(err, "record activity sample")
-	}
-	return nil
+	err := s.queries.InsertActivitySample(ctx, storedb.InsertActivitySampleParams{
+		ID:          sample.ID,
+		AppName:     sample.AppName,
+		WindowTitle: sample.WindowTitle,
+		IdleSecs:    sample.IdleSecs,
+		Metadata:    sample.Metadata,
+		SampledAt:   sample.SampledAt.UnixMilli(),
+	})
+	return errors.Wrap(err, "record activity sample")
 }
 
 // ListActivitySamples queries recent activity samples.
-func (s *Store) ListActivitySamples(ctx context.Context, limit int, since time.Time) ([]ActivitySampleRecord, error) {
+func (s *Store) ListActivitySamples(
+	ctx context.Context, limit int, since time.Time,
+) ([]ActivitySampleRecord, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	var rows *sql.Rows
-	var err error
-
+	sinceMs := int64(0)
 	if !since.IsZero() {
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, app_name, window_title, idle_secs, metadata, sampled_at
-			FROM activity_samples
-			WHERE sampled_at >= ?
-			ORDER BY sampled_at DESC
-			LIMIT ?
-		`, since.UnixMilli(), limit)
-	} else {
-		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, app_name, window_title, idle_secs, metadata, sampled_at
-			FROM activity_samples
-			ORDER BY sampled_at DESC
-			LIMIT ?
-		`, limit)
+		sinceMs = since.UnixMilli()
 	}
+	rows, err := s.queries.ListActivitySamples(ctx, storedb.ListActivitySamplesParams{
+		SinceMs:  sinceMs,
+		RowLimit: int64(limit),
+	})
 	if err != nil {
 		return nil, errors.Wrap(err, "list activity samples")
 	}
-	defer rows.Close()
-
 	var records []ActivitySampleRecord
-	for rows.Next() {
-		var a ActivitySampleRecord
-		var sampledAtMs int64
-		if err := rows.Scan(&a.ID, &a.AppName, &a.WindowTitle, &a.IdleSecs, &a.Metadata, &sampledAtMs); err != nil {
-			return nil, errors.Wrap(err, "scan activity sample")
-		}
-		a.SampledAt = time.UnixMilli(sampledAtMs)
-		records = append(records, a)
+	for _, a := range rows {
+		records = append(records, ActivitySampleRecord{
+			ID:          a.ID,
+			AppName:     a.AppName,
+			WindowTitle: a.WindowTitle,
+			IdleSecs:    a.IdleSecs,
+			Metadata:    a.Metadata,
+			SampledAt:   time.UnixMilli(a.SampledAt),
+		})
 	}
-	return records, rows.Err()
+	return records, nil
 }
 
 // RunTrace is a run with everything linked to it: its tool calls in call order

@@ -1,4 +1,4 @@
-.PHONY: build test vet lint arch proto fmt bridge clean install install-clara install-skills install-hooks uninstall sign-cert setup check-deps
+.PHONY: build test vet lint arch sqlc sqlc-check proto fmt bridge clean install install-clara install-skills install-hooks uninstall sign-cert setup check-deps
 
 GOLINES_FLAGS := -m 100 --base-formatter goimports
 BRIDGE_APP_DIR := /usr/local/libexec/ClaraBridge.app
@@ -93,6 +93,12 @@ lint:
 
 arch:
 	go-arch-lint check
+
+sqlc:
+	cd internal/store/storedb && sqlc generate
+
+sqlc-check:
+	cd internal/store/storedb && sqlc diff
 
 ## fmt: format all Go code with golines + goimports
 fmt:
