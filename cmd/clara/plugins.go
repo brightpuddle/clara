@@ -289,6 +289,7 @@ func (l *pluginLoader) loadIntegrationAt(name string, path string) error {
 		"task":    &contract.TaskIntegrationPlugin{},
 		"discord": &contract.DiscordIntegrationPlugin{},
 		"webex":   &contract.WebexIntegrationPlugin{},
+		"google":  &contract.GoogleIntegrationPlugin{},
 	}
 	if _, exists := pluginMap[name]; !exists {
 		pluginMap[name] = &contract.IntegrationPlugin{}
