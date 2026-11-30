@@ -2,6 +2,7 @@ package trigger_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -44,6 +45,17 @@ func TestExampleTriggers_EmailRouting(t *testing.T) {
 
 	repoRoot := filepath.Dir(filepath.Dir(filepath.Dir(examplePath)))
 	urgentTrig.Action.Dir = repoRoot
+
+	// The example script shells out to `clara tool call`, which would hit the live
+	// daemon and send real notifications. Shadow it with a stub that does nothing.
+	stubDir := t.TempDir()
+	stub := "#!/bin/sh\necho '{}'\n"
+	if err := os.WriteFile(filepath.Join(stubDir, "clara"), []byte(stub), 0o755); err != nil {
+		t.Fatalf("failed to write clara stub: %v", err)
+	}
+	urgentTrig.Action.Env = map[string]string{
+		"PATH": stubDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+	}
 	_ = mgr.Register(*urgentTrig)
 
 	// Test non-matching event (different mailbox)
@@ -66,6 +78,7 @@ func TestExampleTriggers_EmailRouting(t *testing.T) {
 	matchEvent := map[string]any{
 		"type": "email.received",
 		"data": map[string]any{
+			"from":    "monitor@brightpuddle.com",
 			"mailbox": "ops@brightpuddle.com",
 			"subject": "CRITICAL: Database primary down",
 			"body":    "Production outage detected on main db cluster.",

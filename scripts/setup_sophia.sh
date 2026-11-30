@@ -130,9 +130,4 @@ echo "✅ Outbound SSH reverse tunnel LaunchAgent started (sophia:4444 -> ${EVE_
 echo "Registering 'laptop' MCP server on eve (${EVE_HOST})..."
 ssh "${USER}@${EVE_HOST}" "/usr/local/bin/clara mcp remove laptop >/dev/null 2>&1 || true; /usr/local/bin/clara mcp add laptop --url http://127.0.0.1:14444/mcp --description 'Sophia (MacBook Pro) VPN & Tmux Satellite'" || true
 
-if [[ "${EVE_PLATFORM}" == "webex" ]]; then
-  SYNC_HINT="Run 'sync' in Webex to see [Clara:sophia] spaces."
-else
-  SYNC_HINT="Run 'sync' in Discord #agents to see #sophia-* channels."
-fi
-echo "🎉 Sophia is now connected to Eve! ${SYNC_HINT}"
+echo "🎉 Sophia is now connected to Eve! Its tools are available under the laptop.* MCP namespace."

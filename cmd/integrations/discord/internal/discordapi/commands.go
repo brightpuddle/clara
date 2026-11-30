@@ -15,30 +15,9 @@ type slashCommand struct {
 	arg string
 }
 
-// slashCommands is the full set of native commands Clara owns. Anything else
-// registered under this application (for example by another program sharing the
-// bot token) is removed at startup.
-var slashCommands = []slashCommand{
-	{"help", "Show Clara commands for this channel", ""},
-	{"status", "System health, triggers and satellite status", ""},
-	{"sync", "Sync agent and tmux sessions into channels", ""},
-	{"recent", "Latest activity per project", ""},
-	{"sessions", "List active sessions", ""},
-	{"spawn", "Start an agent session", "<name> [opencode] [dir] [model=<id>]"},
-	{"resume", "Adopt an existing agent conversation", "[opencode] [session_id]"},
-	{"platform", "View or switch the primary agent platform", "webex | discord"},
-	{"send", "Send text to a tmux session", "<name> <text>"},
-	{"capture", "Capture the last lines of a tmux session", "<name>"},
-	{"runs", "Recent workflow runs", ""},
-	{"triggers", "List workflow triggers", ""},
-	{"run", "Run a trigger", "<trigger id>"},
-	{"code", "Run a headless opencode task", "<prompt>"},
-	{"new", "Start with fresh context", ""},
-	{"clear", "Reinitialize the agent with fresh context", ""},
-	{"model", "Show or change the agent model", "[model id]"},
-	{"stop", "Interrupt the running turn", ""},
-	{"kill", "Close this session and delete the channel", ""},
-}
+// slashCommands is the full set of native commands Clara owns. It is empty while
+// chat is Webex-only; anything registered under this application is removed at startup.
+var slashCommands = []slashCommand{}
 
 func applicationCommands() []*discordgo.ApplicationCommand {
 	out := make([]*discordgo.ApplicationCommand, 0, len(slashCommands))

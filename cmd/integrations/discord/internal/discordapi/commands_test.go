@@ -29,7 +29,4 @@ func TestApplicationCommandsValid(t *testing.T) {
 		}
 		seen[c.Name] = true
 	}
-	if !seen["help"] {
-		t.Fatal("missing /help")
-	}
 }

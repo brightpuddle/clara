@@ -12,7 +12,7 @@ Clara is an efficient, Go-based supervisor and integration bridge. It acts as a 
 - **Smart Rule Triggers:** Event-driven automations use a declarative boolean AST (supporting `and`, `or`, `not`, dot-notation path extraction, regex, and comparison operators) to route incoming CloudEvents to specific scripts.
 - **"Let It Fail" Supervision:** External processes are monitored with configurable timeouts, execution caps, and worker restart policies (`always`, `on_failure`, `never`).
 - **Complete Audit Trail:** Every script execution (stdout, stderr, exit codes, duration) and MCP tool call is recorded to a local SQLite store for instant inspection.
-- **Conversational & Terminal Control Plane:** Native bidirectional integration with Discord and Webex replaces bulky web UIs. Multiplexes tmux development sessions into dedicated Discord channels (`#eve-*`, `#sophia-*`) and supports satellite worker nodes over reverse SSH tunnels.
+- **Conversational & Terminal Control Plane:** Bidirectional Webex chat (plus Discord notifications) replaces bulky web UIs, and supports satellite worker nodes over reverse SSH tunnels.
 
 ---
 
@@ -229,16 +229,9 @@ clara event logs -f                      # Stream live events from the bus
 
 ---
 
-## Conversational Control Plane & Multiplexer
+## Conversational Control Plane
 
-Clara uses Discord and Webex as its primary control surfaces instead of a static web browser UI:
-
-- **Discord Guild Setup:**
-  - **`#agents`**: Central orchestration channel for checking `status`, `sync`, `sessions`, `runs`, `triggers`, and running `/code` tasks.
-  - **`#qa`**: Dedicated channel for Cisco engineering research, meeting transcripts, and weekly rituals (`timesheet`, `myperformance`).
-  - **`#home`**: Personal notes, Obsidian sync, reminders, and family life.
-  - **`#notify`**: Stream of automated triage alerts and digest cards.
-  - **`#eve-<name>` / `#sophia-<name>`**: Active `tmux` terminal channels created dynamically via `sync`. Type directly into Discord or dictate voice notes to send keystrokes to terminal agents.
+Webex is Clara's interactive control surface: message the Clara bot in a 1:1 DM to get notifications, ask questions, and send requests (`status`, `runs`, `triggers`, `run <id>`, `code <prompt>`, or free-form chat). Discord `#notify` also receives notifications and answers chat; it's considered a stable, shelved integration while Webex is the focus.
 
 ---
 

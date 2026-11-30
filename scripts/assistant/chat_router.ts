@@ -2,30 +2,21 @@
 /**
  * ~/.config/clara/scripts/assistant/chat_router.ts
  *
- * Unified Webex (1:1 Bot DM) + Discord (Multiplexed Agent Channels + Voice Notes)
- * Control Plane & Conversational Router for Clara.
+ * Webex (1:1 Bot DM) Conversational Router for Clara.
  *
  * Features:
- * 1. Dual-Platform Support (Webex 1:1 + Discord Server):
- *    - Replies natively to whichever platform & channel/room you messaged from.
+ * 1. Webex 1:1 Bot DM, plus the Discord #notify channel:
+ *    - Replies in the room/channel you messaged from. Other Discord channels are outbound-only.
  *
- * 2. Discord Per-Session Channel Multiplexing (#session-<name>):
- *    - `sync` / `/sync`: Auto-creates `#session-<name>` Discord channels under
- *      "Active Agent Sessions" for every running tmux session, and cleans up dead ones.
- *    - Inside `#session-<name>`:
- *      • Any normal message/voice note is sent straight to that tmux session (`pane.send_keys`)
- *        and replies with the updated terminal output!
- *      • `? <question>` captures the tmux pane and asks the AI to explain/summarize it.
- *      • `capture` shows the latest 35 lines of the pane.
- *      • `/kill` terminates the tmux session and deletes the Discord channel.
- *
- * 3. Mobile Voice Message Dictation (Local Whisper STT):
- *    - Automatically transcribes Discord/Webex voice messages via `ffmpeg` + `whisper-cli`
+ * 2. Mobile Voice Message Dictation (Local Whisper STT):
+ *    - Automatically transcribes voice messages via `ffmpeg` + `whisper-cli`
  *      using a custom technical vocabulary prompt.
  *
- * 4. Conversational Tool-Using Assistant (`gpt-6-luna` default):
+ * 3. Conversational Tool-Using Assistant (`gpt-6-luna` default):
  *    - Full access to Calendar, Reminders, Mail, Webex, Discord, Obsidian ZK,
- *      Minimized Chrome, Tmux, Taskwarrior, SQLite, Shell, and headless `opencode`.
+ *      Minimized Chrome, Taskwarrior, SQLite, Shell, and headless `opencode`.
+ *
+ * Agent session management lives in the OpenCode app, not here.
  */
 
 import { Database } from "bun:sqlite";
@@ -34,32 +25,6 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { callTool, readEvent, runID, triggerID } from "../clara.ts";
-import {
-  getPlatformAdapter,
-  getPrimaryAdapter,
-  getPrimaryPlatform,
-  resolveAnyBoundAgentSession,
-  resolveAnyBoundTmuxSession,
-  setPrimaryPlatform,
-  syncSessionChannels,
-} from "./platform/manager.ts";
-import type { BoundSessionInfo, PlatformType } from "./platform/types.ts";
-import { LOCAL_HOST_PREFIX, LAPTOP_HOST_PREFIX, sanitizeChannelSuffix } from "./platform/discord.ts";
-
-import { formatOrigin } from "./agent/binding.ts";
-import { attentionAnswer } from "./agent/relay_core.ts";
-import { parseSlashCommand } from "./agent/commands.ts";
-import { REMOTE_HOSTS, agentToolFor, splitHost } from "./agent/hosts.ts";
-import { formatHistory } from "./agent/history.ts";
-import { planSync, sessionLabel, type SessionInfo } from "./agent/sync.ts";
-import { formatRecent } from "./agent/recent.ts";
-import { threadStore } from "./agent/threads.ts";
-
-// Set CLARA_AGENT_MANAGED=false to make `/spawn` create tmux sessions again.
-// Existing channels fall back individually by switching their topic to `tmux:...`.
-const AGENT_MANAGED_DEFAULT = process.env.CLARA_AGENT_MANAGED !== "false";
-const MANAGED_AGENTS = new Set(["opencode"]);
-
 const HOME = homedir();
 const STATE_DIR = join(HOME, ".local/share/clara");
 const MODELS_DIR = join(STATE_DIR, "models");
@@ -93,12 +58,14 @@ const { values } = parseArgs({
     prompt: { type: "string" },
     "dry-run": { type: "boolean", default: false },
     room: { type: "string" },
-    platform: { type: "string" }, // "webex" | "discord"
   },
   allowPositionals: true,
 });
 
 type Platform = "webex" | "discord";
+
+// Discord chat is limited to this channel; it is otherwise outbound-only.
+const DISCORD_CHAT_CHANNEL = "notify";
 
 // ==========================================
 // SQLite State Store (Deduplication + Memory)
@@ -138,19 +105,6 @@ stateDb.exec(`
 
   DROP TABLE IF EXISTS agy_prompt_mirror;
   DROP TABLE IF EXISTS agy_hook_dedup;
-
-  CREATE TABLE IF NOT EXISTS pending_reactions (
-    channel_id TEXT,
-    message_id TEXT,
-    session_name TEXT,
-    created_at INTEGER,
-    PRIMARY KEY(channel_id, message_id)
-  );
-
-  CREATE TABLE IF NOT EXISTS channel_backfill_done (
-    channel_id TEXT PRIMARY KEY,
-    backfilled_at INTEGER
-  );
 `);
 
 function isMessageProcessed(msgId: string): boolean {
@@ -204,7 +158,7 @@ function clearChatHistory(roomId: string) {
 }
 
 // ==========================================
-// Unified Reply Helper (Webex & Discord)
+// Reply Helper (Webex)
 // ==========================================
 function splitDiscordChunks(text: string, maxLen = 1900): string[] {
   if (text.length <= maxLen) return [text];
@@ -230,12 +184,8 @@ async function sendReply(
   if (isDryRun) return;
 
   if (platform === "discord") {
-    const chunks = splitDiscordChunks(markdown);
-    for (const chunk of chunks) {
-      await callTool("discord.message.send" as any, {
-        channel_id: targetId,
-        content: chunk,
-      });
+    for (const chunk of splitDiscordChunks(markdown)) {
+      await callTool("discord.message.send" as any, { channel_id: targetId, content: chunk });
     }
     return;
   }
@@ -327,48 +277,6 @@ async function transcribeVoiceAttachment(attachmentUrl: string): Promise<string>
       rmSync(rawPath, { force: true });
       rmSync(wavPath, { force: true });
     } catch {}
-  }
-}
-
-// ==========================================
-// Chat Platform & Tmux Session Multiplexer
-// ==========================================
-
-async function backfillChannelHistoryIfNew(
-  channelId: string,
-  host: "eve" | "sophia",
-  sessionName: string
-): Promise<void> {
-  try {
-    // Check local DB flag
-    const alreadyDone = stateDb
-      .query("SELECT 1 FROM channel_backfill_done WHERE channel_id = ?")
-      .get(channelId);
-    if (alreadyDone) return;
-
-    // 1. Capture the agent pane output directly (works for OpenCode and tmux sessions, local or remote)
-    const captureTool = host === "sophia" ? "laptop.tmux.pane.capture" : "tmux.pane.capture";
-    try {
-      const cap = (await callTool(captureTool as any, {
-        name: sessionName,
-        limit: 35,
-      })) as any;
-      const text = String(cap?.content || "").trim();
-      if (text) {
-        const header = `📜 **--- Attached to Active Session (\`${host}:${sessionName}\`) Recent Output ---**\n\n`;
-        const codeBlock = `\`\`\`text\n${text.slice(-1700)}\n\`\`\``;
-        const primary = getPrimaryAdapter();
-        await primary.sendMessage(channelId, header + codeBlock);
-      }
-    } catch (err: any) {
-      console.warn(`[chat_router] Could not capture initial pane for ${host}:${sessionName}: ${err.message}`);
-    }
-
-    stateDb
-      .query("INSERT OR IGNORE INTO channel_backfill_done (channel_id, backfilled_at) VALUES (?, ?)")
-      .run(channelId, Date.now());
-  } catch (err: any) {
-    console.error(`[chat_router] Error backfilling channel ${channelId}:`, err);
   }
 }
 
@@ -521,190 +429,16 @@ async function handleTriggersCommand(): Promise<string> {
   }
 }
 
-/** Calls an agent.* tool on the host that owns the session (local when undefined). */
-function callAgent(host: string | undefined, name: string, args: Record<string, unknown>) {
-  return callTool(agentToolFor(host, name) as any, args as any);
-}
-
-/** Sessions from this machine and every remote host; an unreachable host is skipped. */
-async function listAgentSessions(): Promise<SessionInfo[]> {
-  const hosts: (string | undefined)[] = [undefined, ...Object.keys(REMOTE_HOSTS)];
-  const lists = await Promise.all(
-    hosts.map(async (h) => {
-      try {
-        const res = (await callAgent(h, "agent.session.list", {})) as any;
-        return (res?.sessions || []) as SessionInfo[];
-      } catch {
-        return [] as SessionInfo[];
-      }
-    })
-  );
-  return lists.flat();
-}
-
-async function readSessionEvents(host: string | undefined, session: string): Promise<any[]> {
-  const all: any[] = [];
-  let after = 0;
-  for (;;) {
-    const res = (await callAgent(host, "agent.events.read", { session, after, limit: 1000 })) as any;
-    const evs = (res?.events || []) as any[];
-    if (evs.length === 0) return all;
-    all.push(...evs.filter((e) => e.type === "message.user" || e.type === "message.assistant"));
-    after = Number(res.next);
-  }
-}
-
-async function backfillAgentHistory(channelId: string, host: string | undefined, session: string) {
-  try {
-    const text = formatHistory(await readSessionEvents(host, session));
-    if (text) await getPrimaryAdapter().sendMessage(channelId, text);
-  } catch (err: any) {
-    console.warn(`[chat_router] history backfill failed for ${session}: ${err.message}`);
-  }
-}
-
-async function syncAgentSessions(): Promise<string> {
-  const primary = getPrimaryAdapter();
-  const other = getPlatformAdapter(primary.platform === "webex" ? "discord" : "webex");
-  const sessions = await listAgentSessions();
-  const lines: string[] = [];
-  try {
-    for (const title of (await primary.migrateLegacyAgentChannels?.(sessions)) ?? []) {
-      lines.push(`- Renamed space to **${title}**`);
-    }
-  } catch (err: any) {
-    lines.push(`- Legacy migration failed: ${err.message}`);
-  }
-  const plan = planSync(sessions, await primary.listAgentChannels());
-  for (const sess of plan.create) {
-    const ch = await primary.ensureAgentChannel(sess.host, sess.id, sessionLabel(sess), sess.dir, Boolean(sess.title?.trim()));
-    await backfillAgentHistory(ch.id, sess.host, sess.id);
-    lines.push(`- Created **${ch.name}** for ${sess.agent} \`${sess.id}\` (history restored)`);
-  }
-  for (const ch of plan.remove) {
-    try {
-      await primary.deleteChannel(ch.id);
-      lines.push(`- Removed **${ch.name}** (session closed)`);
-    } catch (err: any) {
-      lines.push(`- Failed to remove **${ch.name}**: ${err.message}`);
-    }
-  }
-  try {
-    for (const name of (await primary.purgeLegacyAgentChannels?.()) ?? []) {
-      lines.push(`- Removed legacy channel **${name}**`);
-    }
-  } catch {}
-  // Agent channels left on the inactive platform move to the primary one.
-  try {
-    for (const ch of await other.listAgentChannels()) {
-      try {
-        await other.deleteChannel(ch.id);
-        lines.push(`- Removed **${ch.name}** from ${other.platform} (inactive platform)`);
-      } catch (err: any) {
-        lines.push(`- Failed to remove **${ch.name}** from ${other.platform}: ${err.message}`);
-      }
-    }
-  } catch {}
-  return [
-    `### Managed agent sessions`,
-    `${plan.keep.length + plan.create.length} live, ${plan.create.length} created, ${plan.remove.length} removed.`,
-    ...lines,
-  ].join("\n");
-}
-
-async function handleRecentCommand(platform: Platform): Promise<string> {
-  const sessions = await listAgentSessions();
-  const threads = platform === "discord" ? threadStore().list() : [];
-  return formatRecent(sessions as any[], {
-    link: (s) => {
-      const t = threads.find((x) => x.host === s.host && x.session === s.id);
-      return t ? `<#${t.threadId}>` : null;
-    },
-  });
-}
-
-async function handleAgentSessionsCommand(): Promise<string> {
-  const open = (await listAgentSessions()).filter((x) => x.state !== "closed");
-  if (open.length === 0) {
-    return "No managed agent sessions. Use `/spawn <name> [opencode] [dir] [model=<id>]`.";
-  }
-  const rows = open.map(
-    (x: any) =>
-      `- **${sessionLabel(x)}** — ${x.agent}${x.model ? ` \`${x.model}\`` : ""}, ${x.state}, \`${x.dir}\``
-  );
-  return [`### Managed agent sessions (${open.length})`, ...rows].join("\n");
-}
-
-async function handleSessionsCommand(): Promise<string> {
-  try {
-    const sessions = (await callTool("tmux.session.list" as any, {})) as any[];
-    if (!Array.isArray(sessions) || sessions.length === 0) {
-      return "No active `tmux` sessions on `eve` (Mac mini). Use `spawn <name> [opencode|zsh]` to start one.";
-    }
-    let md = `### Active Tmux Sessions on \`eve\` (${sessions.length})\n`;
-    for (const s of sessions) {
-      md += `- **\`${s.name}\`** (${s.attached ? "attached" : "detached"}, ${s.windows} win) → Discord: \`#${LOCAL_HOST_PREFIX}-${sanitizeChannelSuffix(s.name)}\`\n`;
-      try {
-        const cap = (await callTool("tmux.pane.capture" as any, {
-          name: s.name,
-          limit: 6,
-        })) as any;
-        const lines = String(cap?.content || "")
-          .trim()
-          .split("\n")
-          .filter(Boolean)
-          .slice(-4);
-        if (lines.length > 0) {
-          md += "  ```text\n  " + lines.join("\n  ") + "\n  ```\n";
-        }
-      } catch {}
-    }
-    md += `\n*Run \`sync\` to create/update dedicated \`#eve-*\` / \`#sophia-*\` Discord channels for each session.*`;
-    return md;
-  } catch (err: any) {
-    return `Failed to list tmux sessions: ${err.message}`;
-  }
-}
-
-function getAgentChannelHelp(): string {
-  return [
-    `**Agent channel commands:**`,
-    `- \`/new\` or \`/clear\` — reinitialize the agent process and start with fresh context`,
-    `- \`/model [id]\` — show or change the model (only while idle)`,
-    `- \`/stop\` — interrupt the running turn (queued prompts continue)`,
-    `- \`/kill\` — close the session and delete this channel`,
-    `- \`/recent\` — latest activity per project, with links to each session thread`,
-    `- \`/help\` — this message`,
-    `- Any other \`/<command>\` (e.g. \`/plan\`, \`/compact\`) is sent to the agent as-is.`,
-    `- Anything else is queued as a prompt for the agent. Global commands (\`/status\`, \`/sync\`, \`/sessions\`, \`/spawn\`) run in #agents.`,
-  ].join("\n");
-}
-
 function getHelpMarkdown(): string {
-  const currentPlat = getPrimaryPlatform().toUpperCase();
   return [
-    `### Clara Conversational & Session Control Plane`,
-    `**Commands (native slash commands on Discord, typed `/` commands on Webex):**`,
+    `### Clara Chat`,
+    `**Commands (typed as slash commands):**`,
     `- \`/status\` (or \`status\`) — System health, triggers, and Laptop (\`sophia\`) VPN status`,
-    `- \`/sync\` (or \`sync\`) — Sync active \`tmux\` sessions into dedicated channels/spaces on **${currentPlat}**`,
-    `- \`/platform [webex|discord]\` — View or hot-switch the primary agent development platform`,
-    `- \`/recent\` — Latest activity per project (one line per project, newest first)`,
-    `- \`/sessions\` (or \`sessions\`) — List active \`tmux\` sessions & recent pane output`,
-    `- \`/spawn <name> [opencode] [dir] [model=<id>]\` — Start a managed agent session on \`eve\` + its channel on **${currentPlat}**`,
-    `- \`/resume [opencode] [session_id]\` — Discover or adopt an existing native agent conversation`,
-    `- \`/spawn <name> <shell cmd>\` / \`/spawn sophia:<name>\` — Legacy \`tmux\` session`,
-    `- \`/send <name> <text>\` — Send keystrokes/prompt to a \`tmux\` session & view output`,
-    `- \`/capture <name>\` — Capture last 35 lines of a \`tmux\` session`,
     `- \`/runs\` / \`/triggers\` / \`/run <id>\` — Inspect or trigger Clara workflows`,
     `- \`/code <prompt>\` — Run headless \`opencode\` task in \`~/.config/clara\``,
-    `- \`/new\` — Reset chat memory for this channel (fresh context in agent channels)`,
-    ``,
-    `**Inside an Agent Session Channel/Space (\`#eve-*\`, \`[Clara:eve] *\`):**`,
-    `- Type or record a **Voice Message** to send input directly to that \`tmux\` session`,
-    `- Send \`//<command>\` (e.g. \`//clear\`, \`//plan\`) to pass a slash command cleanly to the agent`,
-    `- Prefix with \`? <question>\` to ask AI about that session's terminal output`,
-    `- In a managed agent channel: \`/model [id]\`, \`/stop\`, \`/clear\`, \`/help\``,
-    `- Type \`/kill\` to terminate the session and delete the space/channel`,
+    `- \`/new\` — Reset chat memory for this channel`,
+    `- Anything else is handled by the conversational assistant. Voice messages are transcribed.`,
+    `Agent sessions are managed in the OpenCode app.`,
   ].join("\n");
 }
 
@@ -853,28 +587,9 @@ async function runConversationalAgent(
     timeZoneName: "short",
   });
 
-  let channelSpecialty = "";
-  if (platform === "discord") {
-    const chLower = channelName.toLowerCase();
-    if (chLower === "agents") {
-      channelSpecialty =
-        "Channel Role (#agents): Primary Clara command & orchestration hub for managing eve-* and sophia-* tmux coding sessions, triggers, runs, and delegating tasks.";
-    } else if (chLower === "qa") {
-      channelSpecialty =
-        "Channel Role (#qa): Work & Cisco engineering research, Q&A, bug scrubs, meeting transcript action items, and MyPerformance/Timesheet rituals.";
-    } else if (chLower === "home") {
-      channelSpecialty =
-        "Channel Role (#home): Personal life, family reminders, personal calendar, home automation/server tasks, and personal Obsidian notes.";
-    } else if (chLower === "notify") {
-      channelSpecialty =
-        "Channel Role (#notify): System notifications, daily digests, and email/Webex triage stream.";
-    }
-  }
-
   const systemPrompt = `You are Clara, Nathan's autonomous personal AI assistant and supervisor daemon running on his 64GB M4 Mac mini (host: eve).
 Current local time: ${nowStr}.
 Active chat platform: ${platform} (channel/room: ${channelName ? `#${channelName} (${targetId})` : targetId}).
-${channelSpecialty}
 ${extraContext}
 
 Your capabilities & operating principles:
@@ -1067,7 +782,7 @@ Your capabilities & operating principles:
 // ==========================================
 async function main() {
   const isDryRun = Boolean(values["dry-run"]);
-  let platform: Platform = (values.platform as Platform) || "webex";
+  let platform: Platform = "webex";
   let targetId = values.room || DEFAULT_WEBEX_ROOM_ID;
   let text = values.prompt || "";
   let messageId = `cli-${Date.now()}`;
@@ -1083,6 +798,8 @@ async function main() {
     messageId = d.message_id || ev.id || messageId;
 
     if (ev?.source === "discord" || d.channel_id) {
+      // Discord chat is limited to the notify channel.
+      if (String(d.channel_name || "").toLowerCase() !== DISCORD_CHAT_CHANNEL) return;
       platform = "discord";
       targetId = d.channel_id;
       sender = d.user || "discord-user";
@@ -1092,19 +809,11 @@ async function main() {
       attachmentUrl = d.attachment_url || "";
       attachmentType = d.attachment_type || "";
     } else {
-      platform = "webex";
       targetId = d.room_id || targetId;
       sender = d.person_email || "";
       text = String(d.text || "").trim();
-      // If room title wasn't in event, look it up if this is a group room
-      channelName = d.room_title || "";
-      if (!channelName && d.room_id && d.room_type === "group") {
-        try {
-          const rooms = ((await callTool("webex.rooms.list" as any, { max: 100 })) || []) as any[];
-          const matchRoom = rooms.find((r: any) => r.id === d.room_id);
-          if (matchRoom) channelName = matchRoom.title;
-        } catch {}
-      }
+      // Only the 1:1 bot DM is handled; group spaces are ignored.
+      if (d.room_type === "group") return;
     }
   }
 
@@ -1113,12 +822,6 @@ async function main() {
     sender.toLowerCase().endsWith("@webex.bot") ||
     sender.toLowerCase().endsWith("@sparkbot.io")
   ) {
-    return;
-  }
-
-  // If this is a Webex group space, only process messages if it is a Clara-managed agent space!
-  if (platform === "webex" && channelName && !channelName.startsWith("[Clara:")) {
-    // Non-Clara Webex group space (ignore normal human conversations)
     return;
   }
 
@@ -1163,292 +866,7 @@ async function main() {
 
   try {
     // ========================================================
-    // 0. Managed agent session channel (agent:<host>:<session> topic/title)
-    // ========================================================
-    const boundAgent = resolveAnyBoundAgentSession(platform, channelName, channelTopic, targetId);
-    if (boundAgent) {
-      const { session, host: agentHost } = boundAgent;
-      const adapter = getPlatformAdapter(platform);
-
-      // Clara's own slash commands never reach the agent; any other `/cmd` does.
-      const cmd = parseSlashCommand(normalized);
-
-      if (cmd) {
-        switch (cmd.name) {
-          case "kill":
-            await callAgent(agentHost, "agent.session.close", { session });
-            await sendReply(platform, targetId, `🛑 Closed agent session \`${session}\`. Deleting channel...`, isDryRun);
-            await adapter.deleteChannel(targetId);
-            return;
-          case "new":
-          case "clear":
-            try {
-              await callAgent(agentHost, "agent.session.clear", { session });
-              await sendReply(platform, targetId, "🧹 Agent session reinitialized with fresh context.", isDryRun);
-            } catch (err: any) {
-              await sendReply(platform, targetId, `⚠️ Could not clear session: ${err.message}`, isDryRun);
-            }
-            return;
-          case "stop":
-          case "interrupt":
-            await callAgent(agentHost, "agent.turn.interrupt", { session });
-            await sendReply(platform, targetId, "⏹️ Interrupt requested.", isDryRun);
-            return;
-          case "model":
-            if (cmd.args) {
-              try {
-                await callAgent(agentHost, "agent.session.model", { session, model: cmd.args.split(/\s+/)[0] });
-                await sendReply(platform, targetId, `🧠 Model set to \`${cmd.args.split(/\s+/)[0]}\`.`, isDryRun);
-              } catch (err: any) {
-                await sendReply(platform, targetId, `⚠️ Could not change model: ${err.message}`, isDryRun);
-              }
-            } else {
-              const info = (await callAgent(agentHost, "agent.session.get", { session })) as any;
-              const cur = info?.session?.model || "(agent default)";
-              await sendReply(
-                platform,
-                targetId,
-                `🧠 Model: \`${cur}\`. Change with \`/model <id>\` (only while idle). With no model set, the agent's own default applies.`,
-                isDryRun
-              );
-            }
-            return;
-          case "recent":
-            await sendReply(platform, targetId, await handleRecentCommand(platform), isDryRun);
-            return;
-          case "help":
-            await sendReply(platform, targetId, getAgentChannelHelp(), isDryRun);
-            return;
-          default:
-            return;
-        }
-      }
-
-      // A chat message answers the session's open question, if there is one.
-      try {
-        const res = (await callAgent(agentHost, "agent.attention.list", {})) as any;
-        const hit = attentionAnswer(res?.attentions || [], session, normalized);
-        if (hit) {
-          const r = (await callAgent(agentHost, "agent.attention.reply", {
-            attention: hit.id,
-            answer: hit.answer,
-            by: platform,
-          })) as any;
-          await sendReply(
-            platform,
-            targetId,
-            r?.resolved === false
-              ? "⚠️ That question was already answered elsewhere."
-              : `✅ Answered: ${hit.answer}`,
-            isDryRun
-          );
-          return;
-        }
-      } catch (err: any) {
-        console.warn(`[chat_router] attention lookup failed: ${err.message}`);
-      }
-
-      const promptText = normalized;
-      // The reply, reactions and queue feedback come back through agent_relay.ts.
-      await callAgent(agentHost, "agent.prompt.send", {
-        session,
-        text: promptText,
-        origin: formatOrigin({ platform, channelId: targetId, messageId }),
-      });
-      return;
-    }
-
-    // ========================================================
-    // 1. Check if this is a Bound Per-Session Channel/Space!
-    // ========================================================
-    const boundSession = resolveAnyBoundTmuxSession(platform, channelName, channelTopic);
-
-    if (boundSession) {
-      const { host, sessionName } = boundSession;
-      const killTool = host === "sophia" ? "laptop.tmux.session.kill" : "tmux.session.kill";
-      const captureTool = host === "sophia" ? "laptop.tmux.pane.capture" : "tmux.pane.capture";
-      const sendKeysTool = host === "sophia" ? "laptop.tmux.pane.send_keys" : "tmux.pane.send_keys";
-      const adapter = getPlatformAdapter(platform);
-
-      if (lower === "/kill" || lower === "kill") {
-        await callTool(killTool as any, { name: sessionName });
-        await sendReply(
-          platform,
-          targetId,
-          `🛑 Killed \`tmux\` session **\`${host}:${sessionName}\`**. Deleting space/channel...`,
-          isDryRun
-        );
-        await adapter.deleteChannel(targetId);
-        return;
-      }
-
-      if (lower === "capture" || lower === "/capture") {
-        const cap = (await callTool(captureTool as any, {
-          name: sessionName,
-          limit: 40,
-        })) as any;
-        await sendReply(
-          platform,
-          targetId,
-          `\`\`\`text\n${String(cap?.content || "").trim().slice(-1850)}\n\`\`\``,
-          isDryRun
-        );
-        return;
-      }
-
-      if (lower === "/help") {
-        await sendReply(
-          platform,
-          targetId,
-          "**tmux session channel:** \`/kill\` ends the session, \`/capture\` shows the pane, \`/help\` shows this, \`? <question>\` asks the AI about it. Everything else (including other \`/<cmd>\`) is typed into the terminal.",
-          isDryRun
-        );
-        return;
-      }
-
-      if (normalized.startsWith("?")) {
-        const question = normalized.slice(1).trim() || "Summarize what this session is doing.";
-        const cap = (await callTool(captureTool as any, {
-          name: sessionName,
-          limit: 60,
-        })) as any;
-        const paneContext = `This channel/space (${channelName}) is bound to ${host} tmux session '${sessionName}'.\nLatest terminal pane output:\n\`\`\`\n${String(cap?.content || "").slice(-4000)}\n\`\`\``;
-        const answer = await runConversationalAgent(platform, targetId, question, paneContext);
-        await sendReply(platform, targetId, answer, isDryRun);
-        return;
-      }
-
-      const sessionInput = normalized;
-
-      // Add instant visibility: reaction + typing indicator
-      let trackingId = messageId;
-      if (messageId && !messageId.startsWith("cli-")) {
-        try {
-          const indicatorId = await adapter.addReaction(targetId, messageId, "⏳");
-          await adapter.sendTyping(targetId);
-          // For Discord, indicatorId is undefined so we track messageId.
-          // For Webex, indicatorId is the temporary "Thinking..." message ID to delete.
-          if (typeof indicatorId === "string" && indicatorId) trackingId = indicatorId;
-          stateDb
-            .query(
-              "INSERT OR REPLACE INTO pending_reactions (channel_id, message_id, session_name, created_at) VALUES (?, ?, ?, ?)"
-            )
-            .run(targetId, trackingId, sessionName, Date.now());
-        } catch {}
-      }
-
-      // Default inside session space/channel: send directly to tmux session!
-      await callTool(sendKeysTool as any, {
-        name: sessionName,
-        text: sessionInput,
-        enter: true,
-      });
-
-      // Poll the tmux pane until output stabilizes and extract only the newly added output.
-      const beforeCap = (await callTool(captureTool as any, {
-        name: sessionName,
-        limit: 40,
-      })) as any;
-      const beforeLines = String(beforeCap?.content || "")
-        .trim()
-        .split("\n")
-        .map((l) => l.trim());
-
-      const busyRegex = /(esc to cancel|Running command|ctrl\+o to expand|Thinking\.\.\.|Working\.\.\.|Generating|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣟])/i;
-      let lastPane = "";
-      let stableCount = 0;
-      const startWait = Date.now();
-      const maxWaitMs = 150_000;
-
-      await new Promise((r) => setTimeout(r, 2500));
-      while (Date.now() - startWait < maxWaitMs) {
-        const cap = (await callTool(captureTool as any, {
-          name: sessionName,
-          limit: 40,
-        })) as any;
-        const currentPane = String(cap?.content || "").trim();
-        const tailLines = currentPane.split("\n").slice(-8).join("\n");
-        const isBusy = busyRegex.test(tailLines);
-
-        if (!isBusy && currentPane === lastPane && currentPane.length > 0) {
-          stableCount++;
-          if (stableCount >= 2) {
-            break;
-          }
-        } else {
-          stableCount = 0;
-        }
-        lastPane = currentPane;
-        await new Promise((r) => setTimeout(r, 2500));
-      }
-
-      // Filter and clean the pane output based on whether this is an OpenCode TUI or standard shell
-      const isOpenCodeTUI =
-        lastPane.includes("ctrl+p commands") ||
-        lastPane.includes("GitHub Copilot") ||
-        lastPane.includes("╹▀▀▀") ||
-        lastPane.includes("Build · Claude");
-
-      let cleanedOutput = "";
-
-      if (isOpenCodeTUI) {
-        // In OpenCode TUI, the bottom status line is fixed. Strip the status bar and chrome borders.
-        let lines = lastPane.split("\n");
-        const borderIdx = lines.findLastIndex(
-          (l) =>
-            l.includes("╹▀▀▀") ||
-            l.includes("ctrl+p commands") ||
-            l.includes("Build · Claude")
-        );
-        if (borderIdx !== -1) {
-          lines = lines.slice(0, borderIdx);
-        }
-        // Remove terminal scrollbar glyphs and clean lines
-        cleanedOutput = lines
-          .map((l) => l.replace(/[█▄▌▐│┃]/g, "").trimEnd())
-          .filter(Boolean)
-          .slice(-35)
-          .join("\n")
-          .trim();
-      } else {
-        // Standard shell / REPL: filter out lines that existed before the command
-        const afterLines = lastPane.split("\n");
-        let startIdx = 0;
-        const anchor = beforeLines.filter(Boolean).slice(-2)[0];
-        if (anchor) {
-          const foundIdx = afterLines.findLastIndex((l) => l.trim() === anchor);
-          if (foundIdx !== -1 && foundIdx + 1 < afterLines.length) {
-            startIdx = foundIdx + 1;
-          }
-        }
-        cleanedOutput = afterLines.slice(startIdx).join("\n").trim();
-      }
-
-      // Resolve pending reactions (change ⏳ to ✅)
-      if (messageId && !messageId.startsWith("cli-")) {
-        try {
-          await adapter.removeReaction(targetId, trackingId, "⏳");
-          await adapter.addReaction(targetId, messageId, "✅");
-          stateDb
-            .query(
-              "DELETE FROM pending_reactions WHERE channel_id = ? AND message_id = ?"
-            )
-            .run(targetId, trackingId);
-        } catch {}
-      }
-
-      const finalOut = (cleanedOutput || lastPane.slice(-1000) || "(no output)").slice(-1800);
-      await sendReply(
-        platform,
-        targetId,
-        `\`\`\`text\n${finalOut}\n\`\`\``,
-        isDryRun
-      );
-      return;
-    }
-
-    // ========================================================
-    // 2. Global Fast-Path Commands (Webex & Discord)
+    // 1. Global Fast-Path Commands (Webex)
     // Supports commands starting with `/` or no prefix.
     // ========================================================
     const strippedLower = lower.replace(/^\//, "");
@@ -1464,47 +882,6 @@ async function main() {
       return;
     }
 
-    if (strippedLower === "sync") {
-      const out = await syncSessionChannels(undefined, backfillChannelHistoryIfNew);
-      let agentOut = "";
-      try {
-        agentOut = await syncAgentSessions();
-      } catch (err: any) {
-        agentOut = `⚠️ Agent session sync failed: ${err.message}`;
-      }
-      await sendReply(platform, targetId, `${agentOut}\n\n${out}`, isDryRun);
-      return;
-    }
-
-    if (strippedLower === "platform" || strippedLower.startsWith("platform ")) {
-      const targetPlat = strippedLower.replace(/^platform\s*/i, "").trim().toLowerCase();
-      if (targetPlat === "webex" || targetPlat === "discord") {
-        await sendReply(
-          platform,
-          targetId,
-          `🔄 Switching primary agent platform to **${targetPlat.toUpperCase()}** and synchronizing sessions...`,
-          isDryRun
-        );
-        const out = await syncSessionChannels(targetPlat as PlatformType, backfillChannelHistoryIfNew);
-        let agentOut = "";
-        try {
-          agentOut = await syncAgentSessions();
-        } catch (err: any) {
-          agentOut = `⚠️ Agent session sync failed: ${err.message}`;
-        }
-        await sendReply(platform, targetId, `${agentOut}\n\n${out}`, isDryRun);
-        return;
-      }
-      const cur = getPrimaryPlatform();
-      await sendReply(
-        platform,
-        targetId,
-        `Current primary agent development platform is **${cur.toUpperCase()}**.\nTo switch, run \`/platform webex\` or \`/platform discord\`.`,
-        isDryRun
-      );
-      return;
-    }
-
     if (strippedLower === "runs") {
       const out = await handleRunsCommand();
       await sendReply(platform, targetId, out, isDryRun);
@@ -1513,17 +890,6 @@ async function main() {
 
     if (strippedLower === "triggers") {
       const out = await handleTriggersCommand();
-      await sendReply(platform, targetId, out, isDryRun);
-      return;
-    }
-
-    if (strippedLower === "recent") {
-      await sendReply(platform, targetId, await handleRecentCommand(platform), isDryRun);
-      return;
-    }
-
-    if (strippedLower === "sessions") {
-      const out = `${await handleAgentSessionsCommand()}\n\n${await handleSessionsCommand()}`;
       await sendReply(platform, targetId, out, isDryRun);
       return;
     }
@@ -1554,158 +920,6 @@ async function main() {
       return;
     }
 
-    if (strippedLower === "resume" || strippedLower.startsWith("resume ")) {
-      const rest = normalized.replace(/^[./]?resume\s*/i, "").trim();
-      const parts = rest.split(/\s+/).filter(Boolean);
-      const agent = parts[0] || "opencode";
-      const nativeId = parts[1];
-
-      if (!nativeId) {
-        try {
-          const res = (await callAgent(undefined, "agent.session.discover", { agent })) as any;
-          const sessions = res?.sessions || [];
-          if (sessions.length === 0) {
-            await sendReply(platform, targetId, `No resumable native **${agent}** sessions found.`, isDryRun);
-            return;
-          }
-          const rows = sessions.slice(0, 10).map((s: any) =>
-            `- \`${s.id}\`: **${s.title || "(no title)"}** (\`${s.dir}\`)`
-          );
-          await sendReply(
-            platform,
-            targetId,
-            `### Resumable ${agent} sessions:\n${rows.join("\n")}\n\nResume with \`/resume ${agent} <session_id>\``,
-            isDryRun
-          );
-        } catch (err: any) {
-          await sendReply(platform, targetId, `⚠️ Failed to discover sessions: ${err.message}`, isDryRun);
-        }
-        return;
-      }
-
-      try {
-        const created = (await callAgent(undefined, "agent.session.resume", { agent, native_id: nativeId })) as any;
-        const sessionId = String(created?.session || "");
-        const primary = getPrimaryAdapter();
-        const info = (await callAgent(undefined, "agent.session.get", { session: sessionId })) as any;
-        const sessionHost = info?.session?.host || LOCAL_HOST_PREFIX;
-        const title = info?.session?.title || `${agent}-${nativeId.slice(-4)}`;
-        const ch = await primary.ensureAgentChannel(sessionHost, sessionId, title, info?.session?.dir);
-        await sendReply(
-          platform,
-          targetId,
-          `Adopted **${agent}** native session \`${nativeId}\` as managed session \`${sessionId}\`. Channel: **\`${ch.name}\`**.`,
-          isDryRun
-        );
-      } catch (err: any) {
-        await sendReply(platform, targetId, `⚠️ Failed to resume session: ${err.message}`, isDryRun);
-      }
-      return;
-    }
-
-    if (strippedLower.startsWith("spawn ")) {
-      const parts = normalized.replace(/^[./]?spawn\s+/i, "").trim().split(/\s+/);
-      let rawName = parts[0];
-      const second = (parts[1] || "").toLowerCase();
-      const { host: spawnHost, name: spawnName } = splitHost(rawName);
-      // Managed session on any agent host, agent opencode, no custom shell command.
-      const wantsManaged =
-        MANAGED_AGENTS.has(second) || (parts.length === 1 && AGENT_MANAGED_DEFAULT);
-      if (wantsManaged) {
-        rawName = spawnName;
-        const agent = MANAGED_AGENTS.has(second) ? second : "opencode";
-        const opts = parts.slice(2);
-        const model = opts.find((o) => o.startsWith("model="))?.slice(6);
-        const dir = opts.find((o) => !o.startsWith("model=")) || join(HOME, ".config/clara");
-        const created = (await callAgent(spawnHost, "agent.session.create", { agent, dir, model, title: rawName })) as any;
-        const sessionId = String(created?.session || "");
-        const primary = getPrimaryAdapter();
-        const sessionHost =
-          ((await callAgent(spawnHost, "agent.session.get", { session: sessionId })) as any)?.session?.host ||
-          spawnHost ||
-          LOCAL_HOST_PREFIX;
-        const ch = await primary.ensureAgentChannel(sessionHost, sessionId, rawName, dir);
-        await sendReply(
-          platform,
-          targetId,
-          `Started managed **${agent}** session \`${sessionId}\` on **\`${sessionHost}\`** in \`${dir}\`. Channel: **\`${ch.name}\`**.`,
-          isDryRun
-        );
-        return;
-      }
-      let targetHost: "eve" | "sophia" = "eve";
-      if (rawName.toLowerCase().startsWith("sophia:") || rawName.toLowerCase().startsWith("laptop:")) {
-        targetHost = "sophia";
-        rawName = rawName.split(":")[1] || "dev";
-      } else if (rawName.toLowerCase().startsWith("eve:")) {
-        rawName = rawName.split(":")[1] || "dev";
-      }
-      const cmd =
-        parts.slice(1).join(" ") ||
-        (targetHost === "sophia" ? "/opt/homebrew/bin/opencode" : `cd ${HOME}/.config/clara && /opt/homebrew/bin/opencode`);
-      const createTool = targetHost === "sophia" ? "laptop.tmux.session.create" : "tmux.session.create";
-      const hostPrefix = targetHost === "sophia" ? LAPTOP_HOST_PREFIX : LOCAL_HOST_PREFIX;
-      await callTool(createTool as any, { name: rawName, command: cmd });
-      const primary = getPrimaryAdapter();
-      let platformNote = "";
-      try {
-        const ch = await primary.ensureSessionChannel(targetHost, rawName);
-        if (ch?.id) {
-          platformNote = `\nCreated ${primary.platform === "webex" ? "Webex space" : "Discord channel"} **\`${ch.name}\`**.`;
-        }
-      } catch {}
-      await sendReply(
-        platform,
-        targetId,
-        `Started detached \`tmux\` session **\`${rawName}\`** on **\`${targetHost}\`** running \`${cmd}\`.${platformNote}`,
-        isDryRun
-      );
-      return;
-    }
-
-    if (strippedLower.startsWith("send ")) {
-      const rest = normalized.replace(/^[./]?send\s+/i, "").trim();
-      const firstSpace = rest.indexOf(" ");
-      if (firstSpace === -1) {
-        await sendReply(platform, targetId, "Usage: `/send <session_name> <text>`", isDryRun);
-        return;
-      }
-      const sessionName = rest.slice(0, firstSpace).trim();
-      const promptText = rest.slice(firstSpace + 1).trim();
-      await callTool("tmux.pane.send_keys" as any, {
-        name: sessionName,
-        text: promptText,
-        enter: true,
-      });
-      await new Promise((r) => setTimeout(r, 2500));
-      const cap = (await callTool("tmux.pane.capture" as any, {
-        name: sessionName,
-        limit: 25,
-      })) as any;
-      await sendReply(
-        platform,
-        targetId,
-        `Sent to **\`${sessionName}\`**. Latest pane output:\n\`\`\`text\n${String(cap?.content || "").trim().slice(-1500)}\n\`\`\``,
-        isDryRun
-      );
-      return;
-    }
-
-    if (strippedLower.startsWith("capture ")) {
-      const sessionName = normalized.replace(/^[./]?capture\s+/i, "").trim();
-      const cap = (await callTool("tmux.pane.capture" as any, {
-        name: sessionName,
-        limit: 35,
-      })) as any;
-      await sendReply(
-        platform,
-        targetId,
-        `**\`${sessionName}\`** pane output:\n\`\`\`text\n${String(cap?.content || "").trim().slice(-1800)}\n\`\`\``,
-        isDryRun
-      );
-      return;
-    }
-
     if (strippedLower.startsWith("code ")) {
       const codePrompt = normalized.replace(/^[./]?code\s+/i, "").trim();
       await sendReply(platform, targetId, `Running \`opencode\` on: *${codePrompt}*...`, isDryRun);
@@ -1715,7 +929,7 @@ async function main() {
     }
 
     // ========================================================
-    // 3. Default: Conversational Tool-Using Agent Loop
+    // 2. Default: Conversational Tool-Using Agent Loop
     // ========================================================
     const answer = await runConversationalAgent(platform, targetId, normalized, "", channelName);
     await sendReply(platform, targetId, answer, isDryRun);

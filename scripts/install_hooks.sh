@@ -20,6 +20,9 @@ mkdir -p "$DEST_SCRIPTS_DIR"
 if [ -d "$REPO_DIR/scripts/assistant" ]; then
   cp -Rf "$REPO_DIR/scripts/assistant/"* "$DEST_SCRIPTS_DIR/"
   rm -f "$DEST_SCRIPTS_DIR/agy_prompt_hook.ts" "$DEST_SCRIPTS_DIR/agy_stop_hook.ts"
+  # Agent session management moved to the OpenCode app; drop its leftovers so a stale
+  # agent_relay worker cannot keep recreating session channels.
+  rm -rf "$DEST_SCRIPTS_DIR/agent" "$DEST_SCRIPTS_DIR/platform" "$DEST_SCRIPTS_DIR/agent_relay.ts"
   chmod +x "$DEST_SCRIPTS_DIR/"*.ts 2>/dev/null || true
   echo "✅ Installed assistant scripts to $DEST_SCRIPTS_DIR"
 fi

@@ -9,7 +9,7 @@
 3. Coordinates **Schedule Triggers** (cron / intervals) and **Worker Triggers** (supervised long-running background processes with configurable restart policies).
 4. Supervises **External Scripts** (primarily TypeScript via Bun, alongside Python and shell binaries) in a "let it fail" process model, capturing stdout, stderr, execution durations, and exit codes into a local SQLite audit store.
 5. Hosts a full **Model Context Protocol (MCP)** tool server (via Streamable HTTP, SSE, and internal registry) exposing built-in tools (filesystem, database, shell, search, chrome automation, macOS bridge) and native Go plugins (`hashicorp/go-plugin`), with auto-generated TypeScript definitions (`clara types gen`).
-6. Bridges seamlessly into **Discord** and **Webex** as primary bidirectional control planes, multiplexing tmux development sessions into dedicated Discord channels (`#eve-*`, `#sophia-*`) and supporting satellite node orchestration over SSH reverse tunnels.
+6. Bridges into **Webex** as the bidirectional chat control plane (notifications, questions, requests) and **Discord** `#notify` (shelved, known good) and supports satellite node orchestration over SSH reverse tunnels. Agent session management lives in the OpenCode app, not in chat.
 
 > **Exploratory Branch:** Zero backwards compatibility is required. Workflows and logic live in external scripts (e.g. TypeScript / Bun) calling MCP tools, while Clara itself focuses on robust supervision, routing, and tool hosting.
 
@@ -58,7 +58,7 @@ External Signals / Sensors
 | **Event Bus** | Central transport for CloudEvents fan-out | `internal/supervisor/event_bus.go` |
 | **Tool Registry & MCP** | Exposes native tools and satellite tools over MCP HTTP/SSE and CLI | `internal/registry/`, `internal/server/` |
 | **Audit Store** | SQLite database recording all script runs and tool calls | `internal/store/audit.go` |
-| **Chat Router** | Unified Webex 1:1 Bot DM & Discord Multiplexer control plane | `~/.config/clara/scripts/assistant/chat_router.ts` |
+| **Chat Router** | Webex 1:1 Bot DM chat control plane (notifications, questions, requests; no agent management) | `~/.config/clara/scripts/assistant/chat_router.ts` |
 | **Satellite Setup** | Auto-connects MacBook (`sophia`) to Mac mini (`eve`) via reverse SSH | `scripts/setup_sophia.sh` |
 
 ### Removed Components
@@ -253,24 +253,20 @@ log.Info().Str("trigger_id", id).Str("event_type", ev.Type).Msg("trigger fired")
 ## Multi-Host Topology & Conversational Control Plane
 
 ### Two-Computer Model
-- **`eve` (M4 Mac mini 64GB):** Always-on Coordinator Hub. Runs Webex/Discord bot connections, central triggers, audit log SQLite store, and manages local `tmux` sessions (`#eve-*`).
+- **`eve` (M4 Mac mini 64GB):** Always-on Coordinator Hub. Runs Webex/Discord bot connections, central triggers, and the audit log SQLite store.
 - **`sophia` (M4 MacBook Pro 24GB):** VPN & Session Satellite. Connects to Cisco AnyConnect VPN. Reaches `eve` via an outbound reverse SSH tunnel (`ssh -NT -R 14444:127.0.0.1:4444 nathan@eve.brightpuddle.com`) managed by `com.brightpuddle.clara.vpn-tunnel.plist`.
 - **`laptop.*` MCP Namespace:** `eve` mounts `sophia` via Streamable HTTP (`http://127.0.0.1:14444/mcp`). All laptop capabilities (`tmux`, `shell`, `chrome_nathan`, `macos`, `zk`) appear under `laptop.*` with local precedence protection.
 
-### Discord Control Channels & Session Multiplexing
-- **`#agents`:** Primary command & orchestration hub (runs `status`, `sync`, `sessions`, `runs`, `triggers`, `spawn`).
-- **`#qa`:** Cisco engineering Q&A, bug scrubs, meeting action items, timesheets, and performance reviews.
-- **`#home`:** Personal notes, reminders, family calendar, and home automation.
-- **`#notify`:** Proactive notifications, mail/triage cards, and health alerts.
-- **`#eve-<name>` / `#sophia-<name>`:** Dedicated channels bound to active `tmux` sessions. Typing in these channels sends keystrokes directly to the terminal.
-
+### Chat Control Plane
+- **Webex 1:1 bot DM:** The interactive channel for notifications, questions, and requests (`status`, `runs`, `triggers`, `run`, `code`, free-form assistant chat).
+- **Discord `#notify`:** Notification/triage stream (e.g. Seller incident cards); the chat router also answers messages typed there. Other Discord channels are not routed. Discord is a known-good, shelved integration: development focuses on Webex.
 
 ---
 
 ## Agent Management Core (in development)
 
 Clara is gaining a first-class agent management core (`internal/agents`, builtin
-`agent` tools, `agent.*` CloudEvents) that drives agents such as `opencode` over ACP or its peer service, replacing tmux scraping. It is the foundation for a future
+`agent` tools, `agent.*` CloudEvents) that drives agents such as `opencode` over ACP or its peer service. It is the foundation for a future
 iPhone/Mac client. Read these before touching it:
 
 - Roadmap (read first; ordering of all tracks): `docs/ROADMAP.md`
