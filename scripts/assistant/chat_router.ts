@@ -23,8 +23,9 @@ import { Database } from "bun:sqlite";
 import { parseArgs } from "node:util";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { callTool, readEvent, runID, triggerID } from "../clara.ts";
+import { parseTextToolCall } from "./text_tools.ts";
 const HOME = homedir();
 const STATE_DIR = join(HOME, ".local/share/clara");
 const MODELS_DIR = join(STATE_DIR, "models");
@@ -56,6 +57,7 @@ const { values } = parseArgs({
   args: Bun.argv.slice(2),
   options: {
     prompt: { type: "string" },
+    backend: { type: "string" },
     "dry-run": { type: "boolean", default: false },
     room: { type: "string" },
   },
@@ -568,6 +570,101 @@ async function runOpenCodeHeadless(prompt: string, workdir?: string): Promise<st
   return cleanOut || cleanErr || "opencode completed with no output.";
 }
 
+// ==========================================
+// Chat backend: "gateway" (OpenAI tool calling, default) or "llm" (Clara llm.generate
+// with a text tool protocol, e.g. agy over ACP). Switch without a restart: the
+// router runs once per message, so write the backend name to CHAT_BACKEND_FILE
+// (or pass --backend / set CLARA_CHAT_BACKEND). Delete the file to go back.
+// ==========================================
+const CHAT_BACKEND_FILE = join(STATE_DIR, "chat_backend");
+const CHAT_LLM_CATEGORY = process.env.CLARA_CHAT_LLM_CATEGORY || "fast";
+const MAX_TOOL_RESULT_CHARS = 12000;
+
+function chatBackend(): "gateway" | "llm" {
+  let v = String(values.backend || process.env.CLARA_CHAT_BACKEND || "").trim();
+  if (!v && existsSync(CHAT_BACKEND_FILE)) {
+    try {
+      v = readFileSync(CHAT_BACKEND_FILE, "utf8").trim();
+    } catch {}
+  }
+  return v.toLowerCase() === "llm" ? "llm" : "gateway";
+}
+
+const TEXT_TOOL_PROTOCOL = `
+
+## Tool use protocol (plain text)
+You cannot call functions natively, and you must NOT use any built-in tools of your own. To use a Clara tool, reply with ONLY this block and nothing else:
+<clara_call_tool>
+<tool_name>zk.note_search</tool_name>
+<arguments>{"query": "budget"}</arguments>
+</clara_call_tool>
+To hand a coding or workflow task to headless opencode, reply with ONLY:
+<delegate_to_opencode>
+<prompt>detailed instructions</prompt>
+<workdir>optional working directory</workdir>
+</delegate_to_opencode>
+Make one tool call per reply. The result arrives in the next user message beginning with "TOOL_RESULT". When you have what you need, reply with the final answer in Markdown and no tool block.
+
+Available Clara tools:
+${(AGENT_TOOLS[0] as any).function.description}`;
+
+async function runLlmAgent(
+  historyKey: string,
+  systemPrompt: string,
+  history: Array<{ role: string; content: string }>,
+  userMessage: string
+): Promise<string> {
+  const messages: Array<{ role: string; content: string }> = [
+    { role: "system", content: systemPrompt + TEXT_TOOL_PROTOCOL },
+    ...history,
+    { role: "user", content: userMessage },
+  ];
+
+  for (let turn = 0; turn < 10; turn++) {
+    const res: any = await callTool("llm.generate" as any, {
+      category: CHAT_LLM_CATEGORY,
+      messages,
+    });
+    const content = String(res?.message?.content ?? "").trim();
+    if (!content) throw new Error("llm.generate returned no content");
+
+    const parsed = parseTextToolCall(content);
+    if (!parsed) {
+      const finalContent = content.replace(/^\[assistant\]\s*/i, "").trim();
+      appendChatHistory(historyKey, "user", userMessage);
+      appendChatHistory(historyKey, "assistant", finalContent);
+      return finalContent || "Done.";
+    }
+
+    messages.push({ role: "assistant", content });
+    if ("error" in parsed) {
+      messages.push({ role: "user", content: `TOOL_RESULT (error):\n${parsed.error}` });
+      continue;
+    }
+
+    let result = "";
+    let label = parsed.name as string;
+    try {
+      if (parsed.name === "clara_call_tool") {
+        label = String(parsed.args.tool_name || "");
+        console.log(`[chat_router] (llm) Calling Clara tool: ${label}`, JSON.stringify(parsed.args.arguments));
+        const r = await callTool(label as any, parsed.args.arguments || {});
+        result = typeof r === "string" ? r : JSON.stringify(r);
+      } else {
+        console.log(`[chat_router] (llm) Delegating to opencode: ${parsed.args.prompt}`);
+        result = await runOpenCodeHeadless(parsed.args.prompt, parsed.args.workdir);
+      }
+    } catch (err: any) {
+      result = JSON.stringify({ error: err.message });
+    }
+    if (result.length > MAX_TOOL_RESULT_CHARS) {
+      result = result.slice(0, MAX_TOOL_RESULT_CHARS) + "\n...[truncated]";
+    }
+    messages.push({ role: "user", content: `TOOL_RESULT (${label}):\n${result}` });
+  }
+  return "Reached maximum tool-execution turns. Check `runs` or ask me to continue.";
+}
+
 async function runConversationalAgent(
   platform: Platform,
   targetId: string,
@@ -599,6 +696,14 @@ Your capabilities & operating principles:
 2. When scraping Webex meeting transcripts or authenticated web pages, use \`chrome_nathan.navigate\` (which defaults to a minimized background worker window using Nathan's logged-in Chrome profile), \`chrome_nathan.wait_for_load\`, \`chrome_nathan.read_page\`, and then \`chrome_nathan.cleanup_tabs\`.
 3. When Nathan asks to modify or build Clara scripts/triggers in \`~/.config/clara\` or Go code in \`/Users/nathan/src/clara/main\`, either inspect/edit directly via \`fs.*\` / \`shell.run\` or call \`delegate_to_opencode\`.
 4. Keep responses concise, well-formatted in Markdown, and action-oriented. Once a tool has returned data, provide the final answer directly without calling the same tool again.`;
+
+  if (chatBackend() === "llm") {
+    try {
+      return await runLlmAgent(historyKey, systemPrompt, history, userMessage);
+    } catch (err: any) {
+      console.warn(`[chat_router] llm backend failed (${err.message}); falling back to gateway`);
+    }
+  }
 
   const messages: any[] = [
     { role: "system", content: systemPrompt },
