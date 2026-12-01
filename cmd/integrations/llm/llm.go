@@ -54,6 +54,23 @@ type ProviderConfig struct {
 	APIKey  string `json:"api_key,omitempty"`
 	BaseURL string `json:"base_url,omitempty"`
 	Key     string `json:"key,omitempty"` // For OpenAI compatible
+
+	// Type selects the implementation (gemini|ollama|openai|acp). Defaults to the
+	// provider's name, so existing configs are unchanged.
+	Type string `json:"type,omitempty"`
+	// Command, Args and Timeout configure type "acp": an Agent Client Protocol
+	// harness spawned per call (e.g. command "agy", args ["acp"]).
+	Command string   `json:"command,omitempty"`
+	Args    []string `json:"args,omitempty"`
+	Timeout string   `json:"timeout,omitempty"`
+}
+
+// providerType returns the implementation type for a named provider.
+func providerType(name string, cfg ProviderConfig) string {
+	if cfg.Type != "" {
+		return cfg.Type
+	}
+	return name
 }
 
 type LLMPlugin struct {
@@ -308,9 +325,11 @@ func (p *LLMPlugin) callProviderGenerate(
 	m ModelConfig,
 	req contract.GenerateRequest,
 ) (contract.GenerateResponse, error) {
-	switch providerName {
+	switch providerType(providerName, cfg) {
 	case "gemini":
 		return p.callGeminiGenerate(cfg, m, req)
+	case "acp":
+		return p.callACPGenerate(cfg, m, req)
 	case "ollama":
 		return p.callOllamaGenerate(cfg, m, req)
 	case "openai":
