@@ -63,6 +63,8 @@ type ProviderConfig struct {
 	Command string   `json:"command,omitempty"`
 	Args    []string `json:"args,omitempty"`
 	Timeout string   `json:"timeout,omitempty"`
+	// SystemPrompt replaces the default plain-completion system prompt for acp.
+	SystemPrompt string `json:"system_prompt,omitempty"`
 }
 
 // providerType returns the implementation type for a named provider.
@@ -75,9 +77,11 @@ func providerType(name string, cfg ProviderConfig) string {
 
 type LLMPlugin struct {
 	config Config
+	acp    acpPool
 }
 
 func (p *LLMPlugin) Configure(config []byte) error {
+	p.acp.reset()
 	if err := json.Unmarshal(config, &p.config); err != nil {
 		return errors.Wrap(err, "unmarshal llm config")
 	}
@@ -329,7 +333,7 @@ func (p *LLMPlugin) callProviderGenerate(
 	case "gemini":
 		return p.callGeminiGenerate(cfg, m, req)
 	case "acp":
-		return p.callACPGenerate(cfg, m, req)
+		return p.callACPGenerate(providerName, cfg, m, req)
 	case "ollama":
 		return p.callOllamaGenerate(cfg, m, req)
 	case "openai":

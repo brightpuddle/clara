@@ -197,6 +197,10 @@ internal/
   ipc/              # Unix domain socket IPC protocol
   loghub/           # Central ring-buffer log hub
   ringbuf/          # Thread-safe circular buffer
+pkg/
+  contract/         # go-plugin RPC contracts shared by daemon and integrations
+  sdk/              # Script/plugin SDK helpers
+  acp/              # Agent Client Protocol client: JSON-RPC conn, process spawn, TextGen
 ```
 
 ---
@@ -287,9 +291,23 @@ make sqlc-check    # generated audit queries match internal/store/storedb/
 make vet && make lint && make test
 ```
 
-- **Layering:** `.go-arch-lint.yml` is the source of truth. A new cross-package import that
-  `make arch` rejects means the design is wrong, not the config. Do not add an allow entry or
-  new `TODO(arch-debt)` without asking. Test files are excluded from the check.
+- **Layering:** `.go-arch-lint.yml` is the source of truth and **it is a living document**.
+  The rules exist to keep dependencies understandable and the build stable, not to slow
+  development. A `make arch` failure is a prompt to decide, not a wall:
+  1. *Usually the code is in the wrong place.* If two components need the same logic, move it
+     to a shared leaf package under `pkg/` (e.g. `pkg/acp`, `pkg/contract`, `pkg/sdk`) and list
+     it in `commonComponents`. Leaf packages may be imported by anything and must not import
+     `internal/` or `cmd/`. Do not duplicate code to dodge a rule.
+  2. *Sometimes the architecture is what is wrong.* If a new component, a new layer or a new
+     dependency edge is the right design, edit `.go-arch-lint.yml` in the same commit, keep
+     the layer comment at the top of the file accurate, and say why in the commit message.
+     Edges that change the layering story (a lower layer now depending on a higher one, a new
+     tier) also get a short ADR in `docs/adr/`. Routine additions (a new package, a new
+     integration, a new `pkg/` leaf) need no ADR and no permission.
+  3. *Avoid debt.* Do not add `TODO(arch-debt)` markers or broad allow entries to silence a
+     failure; fix it by (1) or (2). If you must defer, tell the user in your summary.
+  Every new package must be attached to a component, and `make arch` must pass before commit.
+  Test files are excluded from the check.
 - **Audit SQL:** edit `internal/store/storedb/schema.sql` and `queries/audit.sql`, then
   `make sqlc`. Never hand-edit generated files. The runtime DDL in `audit.go` must match
   `schema.sql` (`TestAuditSchemaMatchesSQLC`).

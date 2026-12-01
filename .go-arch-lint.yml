@@ -30,6 +30,8 @@ allow:
 #   runtime    supervisor, orchestrator
 #   platform   registry, config, store, loghub, ringbuf, ipc, ...
 #   agents     self-contained agent core
+#   pkg/*      shared leaf libraries (acp, contract, sdk): importable by anything,
+#              must not import internal/ or cmd/
 
 components:
   agents:       { in: internal/agents }
@@ -65,9 +67,12 @@ components:
   theme:        { in: internal/theme }
   toolcatalog:  { in: internal/toolcatalog }
   sdk:          { in: pkg/sdk }
+  acp:          { in: pkg/acp }
   contract:     { in: pkg/contract/** }
   cli:          { in: cmd/clara }
   integrations: { in: [cmd/integrations/zk, cmd/integrations/llm, cmd/integrations/web, cmd/integrations/chrome, cmd/integrations/task, cmd/integrations/tmux] }
+  int-google:   { in: cmd/integrations/google }
+  int-googleapi: { in: [cmd/integrations/google/auth, cmd/integrations/google/gmail, cmd/integrations/google/tasks] }
   int-discord:  { in: cmd/integrations/discord }
   int-discordapi: { in: cmd/integrations/discord/internal/discordapi }
   int-webex:    { in: cmd/integrations/webex }
@@ -75,6 +80,7 @@ components:
   rootembed:    { in: . }
 
 commonComponents:
+  - acp
   - ringbuf
   - pathutil
   - sdk
@@ -104,6 +110,11 @@ deps:
     mayDependOn: [agents, agents-adapter, agents-log, agents-opencode, agents-projection, agents-runner]
   cli:
     mayDependOn: [agents, agents-hub, agents-manager, agents-opencode, auth, builtin, builtin-clara, cockpit, config, health, ipc, loghub, orchestrator, registry, report, server, store, supervisor, telemetry, trigger, typestub, rootembed]
+    anyVendorDeps: true
+  int-google:
+    mayDependOn: [contract, int-googleapi]
+  int-googleapi:
+    mayDependOn: [contract]
     anyVendorDeps: true
   int-discord:
     mayDependOn: [contract, int-discordapi]
