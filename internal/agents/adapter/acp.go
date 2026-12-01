@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +14,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/brightpuddle/clara/internal/agents"
+	"github.com/brightpuddle/clara/pkg/acp"
 )
 
 // Dialer starts an agent and returns its stdio as one stream. dir is the
@@ -40,7 +40,7 @@ func NewOpencode(bin string, log zerolog.Logger) *ACP {
 
 func (a *ACP) Name() string { return a.name }
 
-func (a *ACP) handshake(ctx context.Context, c *rpcConn) error {
+func (a *ACP) handshake(ctx context.Context, c *acp.Conn) error {
 	err := c.Call(ctx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientCapabilities": map[string]any{},
@@ -54,7 +54,7 @@ func (a *ACP) List(ctx context.Context) ([]NativeSession, error) {
 	if err != nil {
 		return nil, errors.Wrapf(err, "%s: start agent", a.name)
 	}
-	c := newRPCConn(rw, nil, nil, func(error) { _ = rw.Close() })
+	c := acp.NewConn(rw, nil, nil, func(error) { _ = rw.Close() })
 	defer func() {
 		_ = c.Close()
 		<-c.Done()
@@ -112,7 +112,7 @@ func (a *ACP) Open(ctx context.Context, spec OpenSpec) (AgentSession, error) {
 		events:    make(chan AgentEvent, 256),
 		abandoned: make(chan struct{}),
 	}
-	s.conn = newRPCConn(rw, s.handleRequest, s.handleNotify, s.onClose)
+	s.conn = acp.NewConn(rw, s.handleRequest, s.handleNotify, s.onClose)
 
 	if err := s.start(ctx, spec); err != nil {
 		close(s.abandoned)
@@ -134,7 +134,7 @@ func (a *ACP) Open(ctx context.Context, spec OpenSpec) (AgentSession, error) {
 type acpSession struct {
 	a      *ACP
 	rw     io.ReadWriteCloser
-	conn   *rpcConn
+	conn   *acp.Conn
 	events chan AgentEvent
 
 	abandoned      chan struct{} // closed when nobody will read events (failed open)
@@ -166,7 +166,7 @@ func (s *acpSession) start(ctx context.Context, spec OpenSpec) error {
 		s.mu.Lock()
 		s.nativeID = spec.ResumeID
 		s.mu.Unlock()
-		err := s.conn.call(ctx, "session/load", map[string]any{
+		err := s.conn.CallHook(ctx, "session/load", map[string]any{
 			"sessionId":  spec.ResumeID,
 			"cwd":        spec.Dir,
 			"mcpServers": []any{},
@@ -179,7 +179,7 @@ func (s *acpSession) start(ctx context.Context, spec OpenSpec) error {
 			return errors.Wrapf(err, "%s: load session", s.a.name)
 		}
 	} else {
-		err := s.conn.call(ctx, "session/new", map[string]any{
+		err := s.conn.CallHook(ctx, "session/new", map[string]any{
 			"cwd":        spec.Dir,
 			"mcpServers": []any{},
 		}, nil, func(res json.RawMessage) {
@@ -247,7 +247,7 @@ func (s *acpSession) promptReply(promptID string, res json.RawMessage, err error
 	s.mu.Lock()
 	s.inflight = ""
 	s.mu.Unlock()
-	if errors.Is(err, ErrClosed) {
+	if errors.Is(err, acp.ErrClosed) {
 		return // Exited reports it; the runner marks the open turn interrupted
 	}
 	s.flush()
@@ -353,7 +353,7 @@ func (s *acpSession) handleRequest(method string, params json.RawMessage) (any, 
 		}
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
-	return nil, &RPCError{Code: codeMethodNotFound, Message: "method not found: " + method}
+	return nil, &acp.RPCError{Code: acp.CodeMethodNotFound, Message: "method not found: " + method}
 }
 
 type sessionUpdate struct {
@@ -484,32 +484,8 @@ func summarize(text string) string {
 // ExecDialer runs `bin args...` as the agent process.
 func ExecDialer(bin string, args []string, log zerolog.Logger) Dialer {
 	return func(_ context.Context, dir string) (io.ReadWriteCloser, error) {
-		cmd := exec.Command(bin, args...)
-		cmd.Dir = dir
-		cmd.Env = managedEnv(os.Environ())
-		cmd.Stderr = stderrLog{log.With().Str("agent", bin).Logger()}
-		stdin, err := cmd.StdinPipe()
-		if err != nil {
-			return nil, errors.Wrap(err, "stdin pipe")
-		}
-		// An os.Pipe keeps the read side ours, so Wait never closes it under the reader.
-		pr, pw, err := os.Pipe()
-		if err != nil {
-			return nil, errors.Wrap(err, "stdout pipe")
-		}
-		cmd.Stdout = pw
-		if err := cmd.Start(); err != nil {
-			_ = pr.Close()
-			_ = pw.Close()
-			return nil, errors.Wrapf(err, "start %s", bin)
-		}
-		_ = pw.Close()
-		p := &procConn{cmd: cmd, stdin: stdin, stdout: pr, exited: make(chan struct{})}
-		go func() {
-			_ = cmd.Wait()
-			close(p.exited)
-		}()
-		return p, nil
+		stderr := stderrLog{log.With().Str("agent", bin).Logger()}
+		return acp.Spawn(bin, args, dir, managedEnv(os.Environ()), stderr)
 	}
 }
 
@@ -532,30 +508,4 @@ func (w stderrLog) Write(b []byte) (int, error) {
 		w.l.Debug().Msg(msg)
 	}
 	return len(b), nil
-}
-
-type procConn struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout *os.File
-	exited chan struct{}
-	once   sync.Once
-}
-
-func (p *procConn) Read(b []byte) (int, error)  { return p.stdout.Read(b) }
-func (p *procConn) Write(b []byte) (int, error) { return p.stdin.Write(b) }
-
-// Close asks the agent to exit by closing its stdin, then kills it after a grace period.
-func (p *procConn) Close() error {
-	p.once.Do(func() {
-		_ = p.stdin.Close()
-		select {
-		case <-p.exited:
-		case <-time.After(2 * time.Second):
-			_ = p.cmd.Process.Kill()
-			<-p.exited
-		}
-		_ = p.stdout.Close()
-	})
-	return nil
 }

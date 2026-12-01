@@ -1,4 +1,4 @@
-package adapter
+package acp
 
 import (
 	"bufio"
@@ -14,8 +14,8 @@ import (
 
 // JSON-RPC error codes used by the client.
 const (
-	codeMethodNotFound = -32601
-	codeInternal       = -32603
+	CodeMethodNotFound = -32601
+	CodeInternal       = -32603
 )
 
 // ErrClosed is reported for calls that were pending when the connection ended.
@@ -45,49 +45,49 @@ type wireMsg struct {
 	Error   *RPCError       `json:"error,omitempty"`
 }
 
-// requestHandler answers a request from the peer. A nil result with nil error
+// RequestHandler answers a request from the peer. A nil result with nil error
 // is sent as an empty object.
-type requestHandler func(method string, params json.RawMessage) (any, error)
+type RequestHandler func(method string, params json.RawMessage) (any, error)
 
-// notifyHandler receives notifications from the peer, on the read goroutine.
-type notifyHandler func(method string, params json.RawMessage)
+// NotifyHandler receives notifications from the peer, on the read goroutine.
+type NotifyHandler func(method string, params json.RawMessage)
 
-// replyFunc receives the response to a request on the read goroutine, so work
+// ReplyFunc receives the response to a request on the read goroutine, so work
 // done there is ordered with notifications that arrived before the response.
-type replyFunc func(result json.RawMessage, err error)
+type ReplyFunc func(result json.RawMessage, err error)
 
-// rpcConn is a newline-delimited JSON-RPC 2.0 connection. One goroutine reads;
+// Conn is a newline-delimited JSON-RPC 2.0 connection. One goroutine reads;
 // handlers and reply hooks run on it and must not block on the connection.
-type rpcConn struct {
+type Conn struct {
 	rw       io.ReadWriteCloser
-	onReq    requestHandler
-	onNotify notifyHandler
+	onReq    RequestHandler
+	onNotify NotifyHandler
 	onClose  func(err error)
 
 	wmu sync.Mutex // serialises writes
 
 	mu      sync.Mutex
 	nextID  int64
-	pending map[int64]replyFunc
+	pending map[int64]ReplyFunc
 	dead    bool
 
 	done chan struct{}
 }
 
-// newRPCConn starts the read loop. onClose runs on the read goroutine once the
+// NewConn starts the read loop. onClose runs on the read goroutine once the
 // loop ends and every pending request has been failed with ErrClosed.
-func newRPCConn(
+func NewConn(
 	rw io.ReadWriteCloser,
-	onReq requestHandler,
-	onNotify notifyHandler,
+	onReq RequestHandler,
+	onNotify NotifyHandler,
 	onClose func(err error),
-) *rpcConn {
-	c := &rpcConn{
+) *Conn {
+	c := &Conn{
 		rw:       rw,
 		onReq:    onReq,
 		onNotify: onNotify,
 		onClose:  onClose,
-		pending:  map[int64]replyFunc{},
+		pending:  map[int64]ReplyFunc{},
 		done:     make(chan struct{}),
 	}
 	go c.readLoop()
@@ -95,12 +95,12 @@ func newRPCConn(
 }
 
 // Done is closed after the read loop has ended and cleanup has run.
-func (c *rpcConn) Done() <-chan struct{} { return c.done }
+func (c *Conn) Done() <-chan struct{} { return c.done }
 
 // Close closes the underlying transport, which ends the read loop.
-func (c *rpcConn) Close() error { return c.rw.Close() }
+func (c *Conn) Close() error { return c.rw.Close() }
 
-func (c *rpcConn) readLoop() {
+func (c *Conn) readLoop() {
 	var loopErr error
 	sc := bufio.NewReaderSize(c.rw, 64*1024)
 	for {
@@ -131,7 +131,7 @@ func (c *rpcConn) readLoop() {
 	close(c.done)
 }
 
-func (c *rpcConn) dispatch(line []byte) {
+func (c *Conn) dispatch(line []byte) {
 	var m wireMsg
 	if err := json.Unmarshal(line, &m); err != nil {
 		return
@@ -163,13 +163,13 @@ func (c *rpcConn) dispatch(line []byte) {
 	}
 }
 
-func (c *rpcConn) answer(m wireMsg) {
+func (c *Conn) answer(m wireMsg) {
 	var (
 		res any
 		err error
 	)
 	if c.onReq == nil {
-		err = &RPCError{Code: codeMethodNotFound, Message: "method not found: " + m.Method}
+		err = &RPCError{Code: CodeMethodNotFound, Message: "method not found: " + m.Method}
 	} else {
 		res, err = c.onReq(m.Method, m.Params)
 	}
@@ -177,7 +177,7 @@ func (c *rpcConn) answer(m wireMsg) {
 	if err != nil {
 		var re *RPCError
 		if !errors.As(err, &re) {
-			re = &RPCError{Code: codeInternal, Message: err.Error()}
+			re = &RPCError{Code: CodeInternal, Message: err.Error()}
 		}
 		reply["error"] = re
 	} else {
@@ -189,7 +189,7 @@ func (c *rpcConn) answer(m wireMsg) {
 	_ = c.write(reply)
 }
 
-func (c *rpcConn) write(v any) error {
+func (c *Conn) write(v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return errors.Wrap(err, "marshal rpc message")
@@ -205,7 +205,7 @@ func (c *rpcConn) write(v any) error {
 
 // Go sends a request and returns once it is written. onReply runs on the read
 // goroutine when the response (or ErrClosed) arrives.
-func (c *rpcConn) Go(method string, params any, onReply replyFunc) error {
+func (c *Conn) Go(method string, params any, onReply ReplyFunc) error {
 	c.mu.Lock()
 	if c.dead {
 		c.mu.Unlock()
@@ -229,13 +229,13 @@ func (c *rpcConn) Go(method string, params any, onReply replyFunc) error {
 }
 
 // Call sends a request and waits for the response, decoding it into out.
-func (c *rpcConn) Call(ctx context.Context, method string, params, out any) error {
-	return c.call(ctx, method, params, out, nil)
+func (c *Conn) Call(ctx context.Context, method string, params, out any) error {
+	return c.CallHook(ctx, method, params, out, nil)
 }
 
-// call is Call with a hook that runs on the read goroutine before the caller is
+// CallHook is Call with a hook that runs on the read goroutine before the caller is
 // released, used to arm per-session state before later notifications arrive.
-func (c *rpcConn) call(
+func (c *Conn) CallHook(
 	ctx context.Context,
 	method string,
 	params, out any,
@@ -272,6 +272,6 @@ func (c *rpcConn) call(
 }
 
 // Notify sends a notification (no response expected).
-func (c *rpcConn) Notify(method string, params any) error {
+func (c *Conn) Notify(method string, params any) error {
 	return c.write(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
 }
