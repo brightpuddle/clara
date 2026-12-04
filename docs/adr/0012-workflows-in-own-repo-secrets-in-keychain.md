@@ -1,6 +1,6 @@
 # 0012: Workflows live in their own repo; secrets come from the keychain
 
-Date: 2026-11-24. Status: accepted.
+Date: 2026-11-24. Status: accepted. Secrets storage superseded by ADR 0013 (flat files).
 
 ## Context
 

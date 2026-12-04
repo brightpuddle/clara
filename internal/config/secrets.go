@@ -1,72 +1,56 @@
 package config
 
 import (
-	"context"
 	"os"
-	"os/exec"
-	"os/user"
+	"path/filepath"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/cockroachdb/errors"
 	"gopkg.in/yaml.v3"
 )
 
-// keychainPrefix marks a ${keychain:<service>} reference, resolved from the macOS
-// login keychain (generic password, account = current user).
-const keychainPrefix = "keychain:"
+// secretPrefix marks a ${secret:<name>} reference, resolved from a flat file named <name>
+// in the secrets directory (CLARA_SECRETS_DIR, default ~/.local/share/clara/secrets).
+// Files must not be readable by group or others; the directory is outside any repo.
+const secretPrefix = "secret:"
 
-const keychainTimeout = 10 * time.Second
-
-// keychainLookup returns the secret stored under service. It is a variable so tests
-// can replace it.
-var keychainLookup = securityLookup
-
-var (
-	keychainMu    sync.Mutex
-	keychainCache = map[string]string{}
-)
-
-func securityLookup(service string) (string, error) {
-	account := os.Getenv("USER")
-	if account == "" {
-		if u, err := user.Current(); err == nil {
-			account = u.Username
-		}
+// SecretsDir returns the directory holding secret files.
+func SecretsDir() string {
+	if d := os.Getenv("CLARA_SECRETS_DIR"); d != "" {
+		return d
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(
-		ctx, "/usr/bin/security", "find-generic-password", "-a", account, "-s", service, "-w",
-	).Output()
-	if err != nil {
-		return "", errors.Newf("keychain item %q not readable for account %q", service, account)
-	}
-	return strings.TrimRight(string(out), "\r\n"), nil
+	return filepath.Join(DefaultDataDir(), "secrets")
 }
 
-func lookupKeychain(service string) (string, error) {
-	keychainMu.Lock()
-	defer keychainMu.Unlock()
-	if v, ok := keychainCache[service]; ok {
-		return v, nil
+func lookupSecret(name string) (string, error) {
+	if name == "" || strings.HasPrefix(name, ".") || strings.ContainsAny(name, "/\\") {
+		return "", errors.Newf("invalid secret name %q", name)
 	}
-	v, err := keychainLookup(service)
+	path := filepath.Join(SecretsDir(), name)
+	info, err := os.Stat(path)
 	if err != nil {
-		return "", err
+		return "", errors.Newf("secret %q not readable at %s", name, path)
 	}
-	keychainCache[service] = v
-	return v, nil
+	if info.Mode().Perm()&0o077 != 0 {
+		return "", errors.Newf(
+			"secret %q has unsafe permissions %o (want 0400); run chmod 400 %s",
+			name, info.Mode().Perm(), path,
+		)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", errors.Newf("secret %q not readable at %s", name, path)
+	}
+	return strings.TrimRight(string(data), "\r\n"), nil
 }
 
-// expandString expands $VAR, ${VAR} and ${keychain:service} in s in a single pass.
-// Resolved values are never re-expanded. A missing keychain item is an error.
+// expandString expands $VAR, ${VAR} and ${secret:name} in s in a single pass.
+// Resolved values are never re-expanded. A missing secret is an error.
 func expandString(s string) (string, error) {
 	var firstErr error
 	out := os.Expand(s, func(name string) string {
-		if svc, ok := strings.CutPrefix(name, keychainPrefix); ok {
-			v, err := lookupKeychain(svc)
+		if name, ok := strings.CutPrefix(name, secretPrefix); ok {
+			v, err := lookupSecret(name)
 			if err != nil && firstErr == nil {
 				firstErr = err
 			}
@@ -114,15 +98,15 @@ func decodeExpanded(data []byte, out any) error {
 	return root.Decode(out)
 }
 
-// SecretRef is a keychain reference found in a config file.
+// SecretRef is a secret reference found in a config file.
 type SecretRef struct {
-	Service string
-	Err     error
+	Name string
+	Err  error
 }
 
-// CheckKeychainRefs lists every ${keychain:service} reference in the YAML files at the
+// CheckSecretRefs lists every ${secret:name} reference in the YAML files at the
 // given paths and reports whether each resolves on this host. Values are never returned.
-func CheckKeychainRefs(paths ...string) ([]SecretRef, error) {
+func CheckSecretRefs(paths ...string) ([]SecretRef, error) {
 	seen := map[string]bool{}
 	var refs []SecretRef
 	for _, p := range paths {
@@ -138,10 +122,10 @@ func CheckKeychainRefs(paths ...string) ([]SecretRef, error) {
 		walk = func(n *yaml.Node) {
 			if n.Kind == yaml.ScalarNode {
 				os.Expand(n.Value, func(name string) string {
-					if svc, ok := strings.CutPrefix(name, keychainPrefix); ok && !seen[svc] {
-						seen[svc] = true
-						_, err := lookupKeychain(svc)
-						refs = append(refs, SecretRef{Service: svc, Err: err})
+					if name, ok := strings.CutPrefix(name, secretPrefix); ok && !seen[name] {
+						seen[name] = true
+						_, err := lookupSecret(name)
+						refs = append(refs, SecretRef{Name: name, Err: err})
 					}
 					return ""
 				})

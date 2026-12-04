@@ -1,6 +1,6 @@
 // Package config handles loading and parsing Clara's configuration file.
 // Config is read from ~/.config/clara/config.yaml by default.
-// All string values support ${ENV_VAR} and ${keychain:<service>} expansion; see secrets.go.
+// All string values support ${ENV_VAR} and ${secret:<name>} expansion; see secrets.go.
 package config
 
 import (
@@ -537,7 +537,7 @@ func toSlice(v any) ([]any, bool) {
 }
 
 func parse(data []byte) (*Config, error) {
-	// ${VAR} and ${keychain:name} in any string value (including nested maps) are
+	// ${VAR} and ${secret:name} in any string value (including nested maps) are
 	// resolved at load time, after YAML parsing.
 	var cfg Config
 	if err := decodeExpanded(data, &cfg); err != nil {

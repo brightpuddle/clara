@@ -13,7 +13,7 @@ import (
 
 // Config edits are targeted: they change only the entries being added or removed in the
 // file that owns them. The merged, secret-expanded Config is never written back, so
-// ${keychain:...} references, comments, and the base/host split all survive.
+// ${secret:...} references, comments, and the base/host split all survive.
 
 // configFiles returns the base config and the conf.d files that exist, in merge order.
 func configFiles(basePath, confDDir string) []string {

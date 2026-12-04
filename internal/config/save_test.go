@@ -33,7 +33,7 @@ func layout(t *testing.T) (base, confD, host string) {
 	confD = filepath.Join(dir, "conf.d")
 	host = filepath.Join(dir, "hosts", "eve.yaml")
 	writeFile(t, base, "# shared\nlog_level: info\nmcp_servers:\n  - name: shared\n    url: http://x/mcp\n")
-	writeFile(t, host, "# eve\nmcp_servers:\n  - name: github\n    command: gh stdio\n    env:\n      TOKEN: \"${keychain:op-t}\"\n")
+	writeFile(t, host, "# eve\nmcp_servers:\n  - name: github\n    command: gh stdio\n    env:\n      TOKEN: \"${secret:op-t}\"\n")
 	if err := os.MkdirAll(confD, 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -44,13 +44,13 @@ func layout(t *testing.T) (base, confD, host string) {
 }
 
 func TestUpsertMCPServerWritesHostFileOnly(t *testing.T) {
-	fakeKeychain(t, map[string]string{"op-t": "resolved-secret-value"})
+	fakeSecrets(t, map[string]string{"op-t": "resolved-secret-value"})
 	base, confD, host := layout(t)
 	baseBefore := readFile(t, base)
 
 	srv := MCPServerConfig{
 		Name: "new", Command: "tool serve", Description: "d",
-		Env: map[string]string{"K": "${keychain:op-t}"},
+		Env: map[string]string{"K": "${secret:op-t}"},
 	}
 	if err := UpsertMCPServer(base, confD, srv); err != nil {
 		t.Fatal(err)
@@ -59,7 +59,7 @@ func TestUpsertMCPServerWritesHostFileOnly(t *testing.T) {
 		t.Fatal("base config was modified")
 	}
 	got := readFile(t, host)
-	for _, want := range []string{"# eve", "name: github", "name: new", "${keychain:op-t}"} {
+	for _, want := range []string{"# eve", "name: github", "name: new", "${secret:op-t}"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("host file missing %q:\n%s", want, got)
 		}
@@ -77,7 +77,7 @@ func TestUpsertMCPServerWritesHostFileOnly(t *testing.T) {
 }
 
 func TestUpsertExistingServerMovesToHostFile(t *testing.T) {
-	fakeKeychain(t, map[string]string{"op-t": "v"})
+	fakeSecrets(t, map[string]string{"op-t": "v"})
 	base, confD, host := layout(t)
 	if err := UpsertMCPServer(base, confD, MCPServerConfig{Name: "shared", URL: "http://y/mcp"}); err != nil {
 		t.Fatal(err)
@@ -100,7 +100,7 @@ func TestUpsertExistingServerMovesToHostFile(t *testing.T) {
 }
 
 func TestRemoveMCPServerFromAnyFile(t *testing.T) {
-	fakeKeychain(t, map[string]string{"op-t": "v"})
+	fakeSecrets(t, map[string]string{"op-t": "v"})
 	base, confD, host := layout(t)
 	found, err := RemoveMCPServer(base, confD, "shared")
 	if err != nil || !found {

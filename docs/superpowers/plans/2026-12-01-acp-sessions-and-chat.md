@@ -1,6 +1,6 @@
 # Persistent ACP sessions for llm and the chat router
 
-Date: 2026-12-01. Status: proposed. Depends on ADR 0006 (ACP harness as llm provider).
+Date: 2026-12-01. Status: proposed. T3-T5 (chat router adoption) superseded 2026-12-04 by Track J / ADR 0014; T0-T2 remain for batch use. Depends on ADR 0006 (ACP harness as llm provider).
 
 ## Why
 

@@ -17,9 +17,9 @@ var secretsCmd = &cobra.Command{
 
 var secretsCheckCmd = &cobra.Command{
 	Use:   "check",
-	Short: "Verify every ${keychain:...} reference in the config resolves on this host",
-	Long: `Lists each ${keychain:service} reference in the config file and reports
-whether it can be read from the macOS keychain on this host. Values are never printed.`,
+	Short: "Verify every ${secret:...} reference in the config resolves on this host",
+	Long: `Lists each ${secret:name} reference in the config file and reports
+whether it can be read from the secrets directory on this host. Values are never printed.`,
 	Args:         cobra.NoArgs,
 	SilenceUsage: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -32,7 +32,7 @@ whether it can be read from the macOS keychain on this host. Values are never pr
 			matches, _ := filepath.Glob(filepath.Join(config.DefaultConfDDir(), "*."+ext))
 			paths = append(paths, matches...)
 		}
-		refs, err := config.CheckKeychainRefs(paths...)
+		refs, err := config.CheckSecretRefs(paths...)
 		if err != nil {
 			return err
 		}
@@ -43,7 +43,7 @@ whether it can be read from the macOS keychain on this host. Values are never pr
 				status = "MISSING"
 				missing++
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "%-8s %s\n", status, r.Service)
+			fmt.Fprintf(cmd.OutOrStdout(), "%-8s %s\n", status, r.Name)
 		}
 		if missing > 0 {
 			return errors.Newf("%d of %d secret(s) not readable", missing, len(refs))

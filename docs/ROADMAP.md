@@ -2,7 +2,7 @@
 
 Master index of where Clara is going and in what order. Detailed task lists live in
 `docs/superpowers/plans/`; this file is the map. Update it whenever direction changes
-(and add an ADR for any reversal). Last revised: 2026-11-24.
+(and add an ADR for any reversal). Last revised: 2026-12-04.
 
 ## Principles
 
@@ -27,10 +27,10 @@ Master index of where Clara is going and in what order. Detailed task lists live
 | Agent core: ACP adapters, session runner, prompt queue, host log, hub | `internal/agents/` |
 | `agent.*` MCP tools and bus events | `internal/builtin/agent/` |
 | `clara agent` CLI (list/new/send/tail/cancel) | `cmd/clara/agent_sessions.go`, `agent_hub.go` |
-| Discord/Webex router (client of the agent core) | `~/.config/clara/scripts/assistant/chat_router.ts`, `agent/` |
+| Discord/Webex router (own gateway loop today; moving to opencode sessions, Track J) | `~/.config/clara/scripts/assistant/chat_router.ts` |
 | Daily automation scripts (mail, digest, vault) | `~/.config/clara/scripts/` (own git repo, `brightpuddle/clara-workflows`; ADR 0012) |
 | Per-host config and enabled triggers | `~/.config/clara/{config.yaml,hosts/,conf.d/}`; `hosts/apply.sh` |
-| Secrets (`${keychain:op-*}`), `clara secrets check` | `internal/config/secrets.go`, `cmd/clara/secrets.go` |
+| Secrets (`${secret:op-*}` flat files), `clara secrets check` | `internal/config/secrets.go`, `cmd/clara/secrets.go` |
 | Triggers, event bus, supervisor | `internal/trigger/`, `internal/supervisor/` |
 | Tool registry and MCP servers | `internal/registry/`, `internal/server/` |
 | Decisions / vocabulary / specs | `docs/adr/`, `docs/GLOSSARY.md`, `docs/superpowers/` |
@@ -44,6 +44,8 @@ Note: live workflows are not in this repo. They live in the separate workflows r
 A Stabilise agent core ─► B Terminal cockpit ─► C Daily priorities ─► D Federation ─► E Mobile ─► F Retire Discord
         (now)               (next, biggest win)    (interleaved)         (Sophia)       (iOS)
                                                                          G Lucia (parked, research)
+
+J opencode-backed chat (ADR 0014; replaces the router's own agent loop)
 
 S Secrets and workflows repo (done) ─► I Run visibility ─► H Unified memory (spike)
                                         (feeds C4 digest)    (uses I's receipts as a source)
@@ -60,7 +62,7 @@ Stage 1 is merged and dogfooded on Eve. Finish the rough edges as they bite.
 - [ ] A2 Router and daemon restart mid-turn: no lost or duplicated messages.
 - [ ] A3 Webex smoke test for managed sessions.
 - [ ] A4 Opt-in integration tests (tag `integration`) with cheap models.
-- [x] A5 Live `~/.config/clara` workflows are in their own git repo (ADR 0012); secrets resolve from the keychain.
+- [x] A5 Live `~/.config/clara` workflows are in their own git repo (ADR 0012); secrets resolve from flat files (ADR 0013).
 - Daily-driver check: all new agent sessions for a week are managed, none via tmux.
 
 ### Track B: opencode peer-client adapter (next; see ADR 0008, supersedes 0007)
@@ -133,7 +135,7 @@ notifications. The macOS native app is dropped in favour of stock opencode (ADR 
 
 Prerequisite for I: scripts must be editable under version control and free of secrets.
 
-- [x] S1 `${keychain:service}` in config (resolved after YAML parse, never re-expanded;
+- [x] S1 `${keychain:service}` (replaced by `${secret:name}`, S10) in config (resolved after YAML parse, never re-expanded;
       missing item fails startup); `config.Save` keeps references; file mode 0600 (`9805db95`).
 - [x] S2 `clara secrets check` (also scans `conf.d/`) (`2990b3f5`).
 - [x] S3 1Password vault `Clara` is source of truth, synced to keychain as `op-<title>`;
@@ -148,11 +150,29 @@ Prerequisite for I: scripts must be editable under version control and free of s
       (Eve's daemon dates from Nov 12, Sophia's from Nov 17) and confirm.
 - [x] S7 Reboot Eve untouched: tested. A fresh login makes the keychain ask for explicit
       approval of the secrets; accepted (one user, host rarely reloads). See ADR 0012.
+- [~] S10 Secrets move from the keychain to flat files (ADR 0013): `${secret:op-*}` read from
+      `~/.local/share/clara/secrets` (0400), written by `~/bin/cp-passwords`. Code, config and
+      docs are done; remaining: run `cp-passwords` on each host, `make install-clara`, restart
+      the daemon, `clara secrets check` clean on both hosts. Supersedes S1/S7 keychain behaviour.
 - [ ] S8 Finish rotating tokens exposed in the old plaintext config; delete stale copies.
 - [x] S9 `clara mcp add/remove` edit only the owning YAML file (new entries go to
       `conf.d/host.yaml`); the merged config is never written back, so references, comments and
       the base/host split survive. `config.Save` removed.
-- Daily-driver check: `clara secrets check` clean on both hosts after a reboot.
+- Daily-driver check: `clara secrets check` clean on both hosts after a reboot, and over SSH.
+
+### Track J: opencode-backed chat (new 2026-12-04; ADR 0014; plan: `docs/superpowers/plans/2026-12-04-opencode-backed-chat.md`)
+
+The router's own agent loop (gateway model, hand-parsed tool calls, silent for minutes) is
+replaced by one long-lived opencode session per chat room. Progress and the final answer are
+relayed from session events; the transcript is visible in every opencode client. Supersedes the
+agy-as-chat-backend tasks (T3-T5) in the 2026-12-01 ACP plan; ACP stays for batch `llm` use.
+
+- [x] J0 Router quick fixes: ack, per-tool and heartbeat progress, Qwen parser, no raw markup.
+- [ ] J1 Spike one room end to end; J2 event relay worker with cursor (also closes A2).
+- [ ] J3 Chat tool allowlist / prompt-injection policy (gate for J4).
+- [ ] J4 Switch free-form chat to sessions, gateway loop as fallback; J5 alert context seeding.
+- [ ] J6 Delete the gateway loop and text tool protocol after the check.
+- Daily-driver check: a week of chat answered via sessions, never >10s without a visible update.
 
 ### Track I: Run visibility (plan: `docs/superpowers/plans/2026-11-20-run-visibility.md`)
 
@@ -190,14 +210,16 @@ ADRs) so agents are guided correctly.
 
 1. B0 spike items, then B1 adapter, then B2 mirror check. (Done.)
 2. B3 picker, A1/A5, and C1 mail triage go-live. (Done; Track S done alongside.)
-3. S6-S8 (finish the secrets cut-over), then I1-I2 (receipts and health), starting with
+3. S6, S8 and S10 (finish the secrets cut-over; S10 unblocks `clara` over SSH and the chat
+   router), then J1-J3 (opencode-backed chat), then I1-I2 (receipts and health), starting with
    mail triage.
 4. H0 (eval set) can run any time; H1+ after I1 so run history has receipts.
 5. A2-A4 and D as dogfooding surfaces issues; C2-C5 (I3 folds into C4), then E.
 
 ## Decisions pending
 
-- Workflows repo and secrets: decided (ADR 0012). Open: whether the host-config split needs
+- Chat session ownership (router SQLite vs agent hub) and relay shape: see Track J open questions.
+- Workflows repo and secrets: decided (ADR 0012; secrets storage superseded by ADR 0013). Open: whether the host-config split needs
   an ADR amendment once S9 lands.
 - Embeddings for confidential (Cisco) content must be local; needs an ADR before H2.
 
