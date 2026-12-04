@@ -173,7 +173,8 @@ agy-as-chat-backend tasks (T3-T5) in the 2026-12-01 ACP plan; ACP stays for batc
       `shell.run`, even a stray `chmod`), which is the case for J3-J5, not more router patching.
 - [x] J1 Spike one room end to end (4s answers, context kept, questions round-trip; findings in
       the plan). [ ] J2 event relay worker with cursor (also closes A2).
-- [ ] J3 Chat tool allowlist / prompt-injection policy (gate for J4).
+- [x] J3 Chat permission profile (deny-by-default, read-only allowlist; opencode `ask` is auto-approved
+      headless so only allow/deny are used). Default chat model `ollama/qwen3.5:9b`. `tool.call.detail` added.
 - [ ] J4 Switch free-form chat to sessions, gateway loop as fallback; J5 alert context seeding.
 - [ ] J6 Delete the gateway loop and text tool protocol after the check.
 - Daily-driver check: a week of chat answered via sessions, never >10s without a visible update.
