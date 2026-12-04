@@ -248,7 +248,8 @@ func (c *Chrome) Tools() ([]byte, error) {
 		mcp.NewTool(
 			"screenshot",
 			mcp.WithDescription(
-				"Capture a PNG screenshot of the visible area of a tab. Returns a data URL.",
+				"Capture a PNG screenshot of a tab without focusing or unminimizing its window. "+
+					"Works on background tabs. Returns a data URL.",
 			),
 			mcp.WithNumber(
 				"tab_id",

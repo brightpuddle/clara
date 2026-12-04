@@ -20,13 +20,34 @@ import (
 )
 
 var (
-	chromeProfileFlag string
-	chromeSocketFlag  string
+	chromeProfileFlag     string
+	chromeSocketFlag      string
+	chromeUserDataDirFlag string
 )
 
 var chromeCmd = &cobra.Command{
 	Use:   "chrome",
 	Short: "Manage the Clara Chrome extension",
+}
+
+// nativeMessagingHostsDir returns the directory Chrome reads native messaging host manifests
+// from. With a dedicated --user-data-dir, Chrome looks inside that instance instead of the
+// interactive user's Chrome profile.
+func nativeMessagingHostsDir(home, userDataDir string) string {
+	if userDataDir != "" {
+		if strings.HasPrefix(userDataDir, "~/") {
+			userDataDir = filepath.Join(home, userDataDir[2:])
+		}
+		return filepath.Join(userDataDir, "NativeMessagingHosts")
+	}
+	return filepath.Join(
+		home,
+		"Library",
+		"Application Support",
+		"Google",
+		"Chrome",
+		"NativeMessagingHosts",
+	)
 }
 
 func resolveSocketPath(profile, customSocket string) string {
@@ -70,7 +91,11 @@ Steps:
   3. Click "Load unpacked" and select the printed extension directory
   4. Copy the Extension ID shown on that page
   5. Run:  clara chrome setup-native <EXTENSION_ID> [--profile <profile>]
-  6. Quit and relaunch Chrome`,
+  6. Quit and relaunch Chrome
+
+For a dedicated automation instance (recommended), also pass
+--user-data-dir <dir> so the manifest is installed inside that instance's
+profile directory instead of your interactive Chrome.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		extID := args[0]
@@ -115,14 +140,7 @@ Steps:
 		}
 
 		manifestJSON, _ := json.MarshalIndent(manifest, "", "  ")
-		destDir := filepath.Join(
-			home,
-			"Library",
-			"Application Support",
-			"Google",
-			"Chrome",
-			"NativeMessagingHosts",
-		)
+		destDir := nativeMessagingHostsDir(home, chromeUserDataDirFlag)
 		if err := os.MkdirAll(destDir, 0755); err != nil {
 			return err
 		}
@@ -227,6 +245,10 @@ func init() {
 
 	chromeSetupNativeCmd.Flags().StringVarP(&chromeProfileFlag, "profile", "p", "", "Chrome profile identifier")
 	chromeSetupNativeCmd.Flags().StringVarP(&chromeSocketFlag, "socket", "s", "", "Bridge Unix domain socket path")
+	chromeSetupNativeCmd.Flags().StringVar(
+		&chromeUserDataDirFlag, "user-data-dir", "",
+		"Dedicated Chrome --user-data-dir; installs the manifest inside that instance",
+	)
 
 	chromeUpdateExtCmd.Flags().StringVarP(&chromeProfileFlag, "profile", "p", "", "Chrome profile identifier")
 

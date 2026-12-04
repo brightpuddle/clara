@@ -13,7 +13,7 @@
  */
 
 const HOST_NAME = 'com.brightpuddle.clara';
-const VERSION   = '0.4.0';
+const VERSION   = '0.4.1';
 
 // Alarm name used for the service-worker keepalive heartbeat.
 const KEEPALIVE_ALARM = 'clara-keepalive';
@@ -345,27 +345,26 @@ async function handleReadPage({ tab_id }) {
   return result;
 }
 
-async function handleScreenshot({ tab_id } = {}) {
-  let windowId;
-  let restoreMinimized = false;
-  if (tab_id != null) {
-    const tab = await chrome.tabs.get(tab_id);
-    windowId = tab.windowId;
-    const win = await chrome.windows.get(windowId);
-    if (win.state === 'minimized') {
-      restoreMinimized = true;
-      await chrome.windows.update(windowId, { state: 'normal', focused: false });
-      await sleep(150);
-    }
-    await chrome.tabs.update(tab_id, { active: true });
+// Capture through the DevTools protocol. Unlike chrome.tabs.captureVisibleTab this works on
+// background and minimized tabs, and it never un-minimizes or activates the window.
+async function handleScreenshot({ tab_id, format = 'png' } = {}) {
+  let targetTabId = tab_id;
+  if (targetTabId == null) {
+    const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!active) throw new Error('no active tab to capture');
+    targetTabId = active.id;
   }
+
+  const target = { tabId: targetTabId };
+  await debuggerAttach(target, '1.3');
   try {
-    const dataUrl = await chrome.tabs.captureVisibleTab(windowId ?? null, { format: 'png' });
-    return { data_url: dataUrl };
+    const result = await sendDebugCmd(target, 'Page.captureScreenshot', {
+      format,
+      fromSurface: true,
+    });
+    return { data_url: `data:image/${format};base64,${result.data}` };
   } finally {
-    if (restoreMinimized && windowId != null) {
-      try { await chrome.windows.update(windowId, { state: 'minimized' }); } catch (_) {}
-    }
+    await debuggerDetach(target);
   }
 }
 

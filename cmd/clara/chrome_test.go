@@ -85,3 +85,36 @@ func TestUpdateExtensionWithProfile(t *testing.T) {
 		t.Errorf("manifest.json does not contain expected extension name: %s", string(manifestContent))
 	}
 }
+
+func TestNativeMessagingHostsDir(t *testing.T) {
+	home := "/Users/test"
+	tests := []struct {
+		name        string
+		userDataDir string
+		expected    string
+	}{
+		{
+			name:        "interactive chrome",
+			userDataDir: "",
+			expected:    filepath.Join(home, "Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts"),
+		},
+		{
+			name:        "dedicated instance",
+			userDataDir: "/tmp/chrome-automation",
+			expected:    filepath.Join("/tmp/chrome-automation", "NativeMessagingHosts"),
+		},
+		{
+			name:        "tilde expansion",
+			userDataDir: "~/chrome-automation",
+			expected:    filepath.Join(home, "chrome-automation", "NativeMessagingHosts"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nativeMessagingHostsDir(home, tc.userDataDir); got != tc.expected {
+				t.Errorf("nativeMessagingHostsDir(%q, %q) = %q; want %q", home, tc.userDataDir, got, tc.expected)
+			}
+		})
+	}
+}
