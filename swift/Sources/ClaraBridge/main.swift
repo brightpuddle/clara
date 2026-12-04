@@ -144,10 +144,16 @@ final class ClaraBridgeGRPCProvider: Clara_Plugin_V1_IntegrationAsyncProvider {
     }
 
     func callTool(request: Clara_Plugin_V1_CallToolRequest, context: GRPCAsyncServerCallContext) async throws -> Clara_Plugin_V1_CallToolResponse {
-        let data = try await self.bridgeTools.callToolSerialized(name: request.name, argumentsData: request.args)
-        var resp = Clara_Plugin_V1_CallToolResponse()
-        resp.result = data
-        return resp
+        do {
+            let data = try await self.bridgeTools.callToolSerialized(name: request.name, argumentsData: request.args)
+            var resp = Clara_Plugin_V1_CallToolResponse()
+            resp.result = data
+            return resp
+        } catch let status as GRPCStatusTransformable {
+            throw status
+        } catch {
+            throw GRPCStatus(code: .unknown, message: "\(error.localizedDescription)")
+        }
     }
 
     func streamEvents(request: Clara_Plugin_V1_StreamEventsRequest, responseStream: GRPCAsyncResponseStreamWriter<Clara_Plugin_V1_Event>, context: GRPCAsyncServerCallContext) async throws {
@@ -1573,14 +1579,32 @@ final class BridgeTools: NSObject, UNUserNotificationCenterDelegate, @unchecked 
     private func mailDelete(_ args: [String: Any]) async throws -> [String: Any] {
         try ensureMailAccess()
         let messageID = try requiredString(args, "message_id")
-        let script = """
+        let script = mailDeleteScript(messageID: messageID)
+        return try executeAppleScript(script) as? [String: Any] ?? [:]
+    }
+
+    /// Builds the AppleScript for mail_delete. The message is looked up per mailbox:
+    /// `first message of every mailbox of every account whose id is N` returns nested lists of
+    /// missing values and fails with -1728 when `id of` is read from it.
+    func mailDeleteScript(messageID: String) -> String {
+        return """
         tell application "Mail"
-            set theMessage to (first message of every mailbox of every account whose id is \(messageID))
+            set theMessage to missing value
+            repeat with acc in accounts
+                repeat with mb in (every mailbox of acc)
+                    try
+                        set theMessage to (first message of mb whose id is \(messageID))
+                        if theMessage is not missing value then exit repeat
+                    end try
+                end repeat
+                if theMessage is not missing value then exit repeat
+            end repeat
+            if theMessage is missing value then error "Message \(messageID) not found"
+            set deletedID to id of theMessage
             delete theMessage
-            return {id:id of theMessage, deleted:true}
+            return {id:deletedID, deleted:true}
         end tell
         """
-        return try executeAppleScript(script) as? [String: Any] ?? [:]
     }
 
     private func mailGetMailboxes(_ args: [String: Any]) async throws -> [[String: Any]] {
@@ -2494,7 +2518,15 @@ private struct StoreChange {
     let item: [String: Any]
 }
 
-private struct MCPToolError: LocalizedError {
+// Without this, gRPC replaces the message with "unknown error processing request" and the
+// real AppleScript/EventKit error never reaches Clara's logs.
+extension MCPToolError: GRPCStatusTransformable {
+    func makeGRPCStatus() -> GRPCStatus {
+        GRPCStatus(code: .unknown, message: message)
+    }
+}
+
+struct MCPToolError: LocalizedError {
     let message: String
     let errorType: String?
     let context: String?

@@ -69,4 +69,25 @@ final class ClaraBridgeTests: XCTestCase {
             XCTAssertNil(error, "compile failed for account=\(account ?? "nil") unread=\(unread): \(String(describing: error))")
         }
     }
+
+    func testMailDeleteScriptCompilesAndLooksUpPerMailbox() {
+        let tools = BridgeTools()
+        let source = tools.mailDeleteScript(messageID: "347270")
+        // "first message of every mailbox of every account" yields nested lists of missing
+        // values, so `id of` fails with -1728 at runtime. The lookup must iterate mailboxes.
+        XCTAssertFalse(source.contains("of every mailbox of every account"))
+        guard let script = NSAppleScript(source: "with timeout of 30 seconds\n\(source)\nend timeout") else {
+            XCTFail("could not create delete script")
+            return
+        }
+        var error: NSDictionary?
+        script.compileAndReturnError(&error)
+        XCTAssertNil(error, "compile failed: \(String(describing: error))")
+    }
+
+    func testMCPToolErrorKeepsMessageOverGRPC() {
+        let status = MCPToolError("AppleScript error: boom").makeGRPCStatus()
+        XCTAssertEqual(status.code, .unknown)
+        XCTAssertEqual(status.message, "AppleScript error: boom")
+    }
 }
