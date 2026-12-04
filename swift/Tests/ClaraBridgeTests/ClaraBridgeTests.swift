@@ -137,6 +137,43 @@ final class ClaraBridgeTests: XCTestCase {
         assertCompiles(plain, "list without excludes")
     }
 
+    func testAppleScriptStringExpressionEscapesAndSplitsLines() {
+        let tools = BridgeTools()
+        let nasty = "He said \"hi\" \\ and left\nsecond line\r\nthird \u{1F600} é"
+        let expr = tools.appleScriptStringExpression(nasty)
+        XCTAssertFalse(expr.contains("\n"), "newlines must be expressed as linefeed, not raw")
+        assertCompiles("return \(expr)", "string expression")
+        XCTAssertEqual(tools.appleScriptStringExpression(""), "\"\"")
+    }
+
+    func testMailGetMessageScriptReturnsRecipientsAndMyAddresses() {
+        let tools = BridgeTools()
+        let source = tools.mailGetMessageScript(messageID: "42")
+        for needle in ["|to|:", "cc:", "my_addresses:"] {
+            XCTAssertTrue(source.contains(needle), "missing \(needle)")
+        }
+        assertCompiles(source, "get message")
+    }
+
+    func testMailCreateDraftScriptsCompile() {
+        let tools = BridgeTools()
+        let body = "Thanks \"Sam\",\nI will look.\n\\o/"
+        let plain = tools.mailCreateDraftScript(
+            subject: "Re: \"Q3\" plan", content: body, to: ["a@b.com", "c@d.com"], cc: ["e@f.com"],
+            accountName: "Exchange", replyToMessageID: nil)
+        assertCompiles(plain, "plain draft")
+        XCTAssertTrue(plain.contains("visible:false"), "drafts must not open compose windows")
+        XCTAssertFalse(plain.contains("outgoing messages of account"))
+        XCTAssertNil(plain.range(of: "\\bsend\\b", options: .regularExpression), "drafts are never sent")
+
+        let reply = tools.mailCreateDraftScript(
+            subject: "", content: body, to: [], cc: [], accountName: nil, replyToMessageID: "347408")
+        assertCompiles(reply, "reply draft")
+        XCTAssertNil(reply.range(of: "\\bsend\\b", options: .regularExpression), "drafts are never sent")
+        XCTAssertTrue(reply.contains("wrote:"), "reply quotes the original")
+        XCTAssertTrue(reply.contains("first message of (mailbox \"Inbox\" of acc)"), "uses the shared locator")
+    }
+
     func testMCPToolErrorKeepsMessageOverGRPC() {
         let status = MCPToolError("AppleScript error: boom").makeGRPCStatus()
         XCTAssertEqual(status.code, .unknown)

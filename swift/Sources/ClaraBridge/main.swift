@@ -521,14 +521,16 @@ final class BridgeTools: NSObject, UNUserNotificationCenterDelegate, @unchecked 
             ),
             tool(
                 name: "mail_create_draft",
-                description: "Create a new draft message in Mail.app.",
+                description: "Create a draft in Mail.app (never sends). Pass reply_to_message_id to draft a reply: recipient, subject, account and the quoted original come from that message.",
                 properties: [
-                    stringProperty("subject", "Email subject."),
-                    stringProperty("content", "Email body content."),
-                    stringProperty("to", "Recipient email address."),
-                    stringProperty("account_name", "Account to create the draft in.")
+                    stringProperty("content", "Draft body text."),
+                    stringProperty("reply_to_message_id", "Numeric Mail id of the message being replied to."),
+                    stringProperty("subject", "Subject (required unless replying)."),
+                    stringProperty("to", "Recipient address(es), comma separated (required unless replying)."),
+                    stringProperty("cc", "CC address(es), comma separated."),
+                    stringProperty("account_name", "Account to create the draft in (ignored when replying).")
                 ],
-                required: ["subject", "content", "to"]
+                required: ["content"]
             ),
             tool(
                 name: "mail_send",
@@ -1482,9 +1484,115 @@ final class BridgeTools: NSObject, UNUserNotificationCenterDelegate, @unchecked 
 
     func mailGetMessageScript(messageID: String) -> String {
         return "tell application \"Mail\"\n" + mailLocateMessageScript(messageID: messageID) + """
-            return {id:id of theMsg, message_id:message id of theMsg, subject:subject of theMsg, sender:sender of theMsg, content:content of theMsg, date_received:date received of theMsg as string, read_status:read status of theMsg}
+            set toList to {}
+            set toRecips to (get to recipients of theMsg)
+            set n to count of toRecips
+            if n > 25 then set n to 25
+            repeat with i from 1 to n
+                set r to item i of toRecips
+                set nm to ""
+                try
+                    set nm to name of r
+                end try
+                set end of toList to (nm & " <" & (address of r) & ">")
+            end repeat
+            set ccList to {}
+            set ccRecips to (get cc recipients of theMsg)
+            set n to count of ccRecips
+            if n > 25 then set n to 25
+            repeat with i from 1 to n
+                set r to item i of ccRecips
+                set nm to ""
+                try
+                    set nm to name of r
+                end try
+                set end of ccList to (nm & " <" & (address of r) & ">")
+            end repeat
+            set myAddrs to {}
+            try
+                set myAddrs to (get email addresses of (account of mailbox of theMsg))
+            end try
+            return {id:id of theMsg, message_id:message id of theMsg, subject:subject of theMsg, sender:sender of theMsg, content:content of theMsg, date_received:date received of theMsg as string, read_status:read status of theMsg, |to|:toList, cc:ccList, my_addresses:myAddrs}
         end tell
         """
+    }
+
+    /// An AppleScript expression for an arbitrary string. Quotes and backslashes are escaped and
+    /// line breaks become `linefeed`, so model- or sender-supplied text cannot break out of the
+    /// literal or end the statement.
+    func appleScriptStringExpression(_ value: String) -> String {
+        let normalized = value.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let pieces = normalized.components(separatedBy: "\n").map { line -> String in
+            let escaped = line.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(escaped)\""
+        }
+        return pieces.joined(separator: " & linefeed & ")
+    }
+
+    /// Builds a draft (never sent). With `replyToMessageID` it replies to that message: recipient,
+    /// `Re:` subject, account and a quoted copy of the original come from Mail. Mail's own
+    /// `reply` command cannot be used because setting `content` on its result does not stick.
+    func mailCreateDraftScript(
+        subject: String, content: String, to: [String], cc: [String], accountName: String?,
+        replyToMessageID: String?
+    ) -> String {
+        var script = "tell application \"Mail\"\n"
+        if let replyID = replyToMessageID {
+            script += mailLocateMessageScript(messageID: replyID)
+            script += """
+                set acct to account of mailbox of theMsg
+                set replyAddr to ""
+                try
+                    set replyAddr to (reply to of theMsg)
+                end try
+                if replyAddr is "" then set replyAddr to (sender of theMsg)
+                set toAddr to (extract address from replyAddr)
+                set origSubject to subject of theMsg
+                set draftSubject to origSubject
+                if origSubject does not start with "Re:" then set draftSubject to "Re: " & origSubject
+                set origText to content of theMsg
+                if (length of origText) > 2000 then set origText to (text 1 thru 2000 of origText)
+                set quoted to ""
+                repeat with p in (paragraphs of origText)
+                    set quoted to quoted & "> " & p & linefeed
+                end repeat
+
+            """
+            script += "    set draftBody to " + appleScriptStringExpression(content)
+            script += " & linefeed & linefeed & \"On \" & ((date received of theMsg) as string) & \", \" & (sender of theMsg) & \" wrote:\" & linefeed & quoted\n"
+            script += "    set toAddrs to {toAddr}\n    set ccAddrs to {}\n"
+        } else {
+            if let accountName, !accountName.isEmpty {
+                script += "    set acct to account " + appleScriptStringExpression(accountName) + "\n"
+            } else {
+                script += "    set acct to first account\n"
+            }
+            script += "    set draftSubject to " + appleScriptStringExpression(subject) + "\n"
+            script += "    set draftBody to " + appleScriptStringExpression(content) + "\n"
+            let list = { (items: [String]) in
+                "{" + items.map { self.appleScriptStringExpression($0) }.joined(separator: ", ") + "}"
+            }
+            script += "    set toAddrs to " + list(to) + "\n"
+            script += "    set ccAddrs to " + list(cc) + "\n"
+        }
+        script += """
+            set myAddrs to (get email addresses of acct)
+            set senderLine to ((get full name of acct) & " <" & (item 1 of myAddrs) & ">")
+            set newMsg to make new outgoing message with properties {subject:draftSubject, content:draftBody, visible:false}
+            set sender of newMsg to senderLine
+            repeat with a in toAddrs
+                tell newMsg to make new to recipient at end of to recipients with properties {address:(contents of a)}
+            end repeat
+            repeat with a in ccAddrs
+                tell newMsg to make new cc recipient at end of cc recipients with properties {address:(contents of a)}
+            end repeat
+            save newMsg
+            return {status:"draft created", subject:draftSubject, account:(name of acct)}
+        end tell
+        """
+        return script
     }
 
     func mailMoveScript(messageID: String, targetMailbox: String, accountName: String) -> String {
@@ -1565,25 +1673,29 @@ final class BridgeTools: NSObject, UNUserNotificationCenterDelegate, @unchecked 
 
     private func mailCreateDraft(_ args: [String: Any]) async throws -> [String: Any] {
         try ensureMailAccess()
-        let subject = try requiredString(args, "subject")
         let content = try requiredString(args, "content")
-        let to = try requiredString(args, "to")
-        let accountName = optionalString(args, "account_name")
-        
-        var script = "tell application \"Mail\"\n"
-        if let accountName = accountName, !accountName.isEmpty {
-            script += "    set newMessage to make new outgoing message with properties {subject:\"\(subject)\", content:\"\(content)\", visible:true} at end of outgoing messages of account \"\(accountName)\"\n"
-        } else {
-            script += "    set newMessage to make new outgoing message with properties {subject:\"\(subject)\", content:\"\(content)\", visible:true}\n"
+        let replyTo = optionalString(args, "reply_to_message_id").flatMap { $0.isEmpty ? nil : $0 }
+        let subject = optionalString(args, "subject") ?? ""
+        let to = addressList(args, "to")
+        if replyTo == nil {
+            guard !subject.isEmpty else { throw MCPToolError("subject is required") }
+            guard !to.isEmpty else { throw MCPToolError("to is required") }
         }
-        script += """
-            tell newMessage
-                make new to recipient at end of to recipients with properties {address:"\(to)"}
-            end tell
-            return {status:"draft created", subject:"\(subject)"}
-        end tell
-        """
-        return try executeAppleScript(script) as? [String: Any] ?? [:]
+        if let replyTo, !replyTo.allSatisfy(\.isNumber) {
+            throw MCPToolError("reply_to_message_id must be a numeric Mail message id")
+        }
+        let script = mailCreateDraftScript(
+            subject: subject, content: content, to: to, cc: addressList(args, "cc"),
+            accountName: optionalString(args, "account_name"), replyToMessageID: replyTo)
+        // Saving to an Exchange Drafts folder can take ~10s.
+        return try executeAppleScript(script, timeout: 60) as? [String: Any] ?? [:]
+    }
+
+    /// Accepts a JSON array or a single string with comma/semicolon separated addresses.
+    nonisolated private func addressList(_ args: [String: Any], _ key: String) -> [String] {
+        let raw: [String] = optionalStringArray(args, key)
+            ?? (optionalString(args, key) ?? "").components(separatedBy: CharacterSet(charactersIn: ",;"))
+        return raw.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
     private func mailSend(_ args: [String: Any]) async throws -> [String: Any] {
