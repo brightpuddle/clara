@@ -149,10 +149,9 @@ install: build $(BRIDGE_APP_EXE) install-skills install-hooks
 
 	install -d "$(LAUNCH_AGENT_DIR)"
 	install -m 644 "$(LAUNCH_AGENT_FILE)" "$(LAUNCH_AGENT_PLIST)"
-	"$(INSTALL_BIN)" agent stop >/dev/null 2>&1 || true
-	# Restart agent via bootstrap/kickstart if loaded, or reload plist
-	launchctl load "$(LAUNCH_AGENT_PLIST)" >/dev/null 2>&1 || true
-	"$(INSTALL_BIN)" agent start >/dev/null 2>&1 || true
+	"$(INSTALL_BIN)" stop >/dev/null 2>&1 || true
+	# Stop then start so the daemon and its plugin processes (ClaraBridge) pick up new binaries.
+	"$(INSTALL_BIN)" start
 
 ## install-clara: build and install only the Go clara agent, plugins, skills, schemas, and hooks
 install-clara: build install-skills install-hooks
@@ -168,10 +167,9 @@ install-clara: build install-skills install-hooks
 
 	install -d "$(LAUNCH_AGENT_DIR)"
 	install -m 644 "$(LAUNCH_AGENT_FILE)" "$(LAUNCH_AGENT_PLIST)"
-	"$(INSTALL_BIN)" agent stop >/dev/null 2>&1 || true
-	# Restart agent via bootstrap/kickstart if loaded, or reload plist
-	launchctl load "$(LAUNCH_AGENT_PLIST)" >/dev/null 2>&1 || true
-	"$(INSTALL_BIN)" agent start >/dev/null 2>&1 || true
+	"$(INSTALL_BIN)" stop >/dev/null 2>&1 || true
+	# Stop then start so the daemon and its plugin processes (ClaraBridge) pick up new binaries.
+	"$(INSTALL_BIN)" start
 
 $(BRIDGE_APP_EXE): build/ClaraBridge.app/Contents/MacOS/ClaraBridge
 	rm -rf "$(BRIDGE_APP_DIR)"
@@ -189,7 +187,7 @@ sign-cert:
 
 ## uninstall: stop Clara and remove the installed binary and LaunchAgent
 uninstall:
-	@if [ -x "$(INSTALL_BIN)" ]; then "$(INSTALL_BIN)" agent stop >/dev/null 2>&1 || true; fi
+	@if [ -x "$(INSTALL_BIN)" ]; then "$(INSTALL_BIN)" stop >/dev/null 2>&1 || true; fi
 	rm -f "$(LAUNCH_AGENT_PLIST)"
 	rm -f "$(INSTALL_BIN)"
 	rm -f "$(BRIDGE_WRAPPER)"

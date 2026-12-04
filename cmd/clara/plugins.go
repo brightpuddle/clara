@@ -168,10 +168,18 @@ func (l *pluginLoader) loadIntegrations(dir string) error {
 	return nil
 }
 
-// Load loads a specific plugin by name, scanning cfg.PluginSearchPaths for
-// the binary. Returns an error if the binary cannot be found.
+// Load loads a specific plugin by name. A path configured for the plugin in cfg.Plugins
+// wins; otherwise cfg.PluginSearchPaths is scanned. Returns an error if the binary cannot
+// be found.
 func (l *pluginLoader) Load(name string) error {
-	path, ok := l.resolvePluginPath(name, "")
+	explicit := ""
+	for _, pc := range l.cfg.Plugins {
+		if pc.Name == name {
+			explicit = pc.Path
+			break
+		}
+	}
+	path, ok := l.resolvePluginPath(name, explicit)
 	if !ok {
 		return fmt.Errorf("plugin %q not found in search paths %v", name, l.cfg.PluginSearchPaths)
 	}
