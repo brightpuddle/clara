@@ -479,7 +479,8 @@ final class BridgeTools: NSObject, UNUserNotificationCenterDelegate, @unchecked 
                 properties: [
                     numberProperty("limit", "Maximum number of messages to return (default: 10)."),
                     stringProperty("account_name", "Optional account name filter."),
-                    boolProperty("unread", "If true, only return unread messages.")
+                    boolProperty("unread", "If true, only return unread messages."),
+                    stringArrayProperty("exclude_ids", "Message IDs to skip when listing unread messages (already triaged)."),
                 ]
             ),
             tool(
@@ -1349,14 +1350,18 @@ final class BridgeTools: NSObject, UNUserNotificationCenterDelegate, @unchecked 
         let limit = optionalInt(args, "limit") ?? 50
         let accountName = optionalString(args, "account_name")
         let unreadOnly = optionalBool(args, "unread") ?? false
-        let script = mailListInboxScript(accountName: accountName, limit: limit, unreadOnly: unreadOnly)
+        let excludeIDs = optionalStringArray(args, "exclude_ids") ?? []
+        let script = mailListInboxScript(
+            accountName: accountName, limit: limit, unreadOnly: unreadOnly, excludeIDs: excludeIDs)
         return try executeAppleScript(script, timeout: 120) as? [[String: Any]] ?? []
     }
 
     /// Builds the AppleScript for mail_list_inbox. Swift multi-line string literals carry no
     /// trailing newline, so every fragment must end with an explicit "\n" or it fuses with the next
     /// one ("end tryif ...") and fails to compile.
-    func mailListInboxScript(accountName: String?, limit: Int, unreadOnly: Bool) -> String {
+    func mailListInboxScript(
+        accountName: String?, limit: Int, unreadOnly: Bool, excludeIDs: [String] = []
+    ) -> String {
         var script = "tell application \"Mail\"\n"
         if let accountName = accountName, !accountName.isEmpty {
             script += """
@@ -1385,14 +1390,34 @@ final class BridgeTools: NSObject, UNUserNotificationCenterDelegate, @unchecked 
             // Read every flag in one Apple Event, then address messages by index. A lazy
             // `whose read status is false` reference would re-run the predicate over the whole
             // inbox for every property of every message (14s for 15 messages on a 5k inbox).
+            // Excluded ids (already triaged) are skipped before any per-message property read,
+            // so cost follows `limit`, not how many unread messages are being kept.
+            let excluded = excludeIDs
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && $0.allSatisfy(\.isNumber) }
+            var skipCheck = ""
+            var skipFetch = ""
+            if !excluded.isEmpty {
+                skipFetch = "    set allIDs to id of every message of theInbox\n"
+                    + "    set excluded to {\(excluded.joined(separator: ", "))}\n"
+                skipCheck = "if excluded does not contain (item i of allIDs) then\n"
+            }
+            script += "    set flags to read status of every message of theInbox\n" + skipFetch
             script += """
-                set flags to read status of every message of theInbox
                 set idxs to {}
                 set total to count of flags
                 repeat with i from 1 to total
                     if (item i of flags) is false then
+
+            """
+            script += "            " + skipCheck
+            script += """
                         set end of idxs to i
                         if (count of idxs) >= \(limit) then exit repeat
+
+            """
+            if !excluded.isEmpty { script += "            end if\n" }
+            script += """
                     end if
                 end repeat
 

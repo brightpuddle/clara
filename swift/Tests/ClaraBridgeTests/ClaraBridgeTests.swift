@@ -123,6 +123,20 @@ final class ClaraBridgeTests: XCTestCase {
         XCTAssertTrue(unread.contains(">= 15"))
     }
 
+    func testMailListInboxExcludeIDsAreNumericAndCompile() {
+        let tools = BridgeTools()
+        let source = tools.mailListInboxScript(
+            accountName: "Exchange", limit: 15, unreadOnly: true,
+            excludeIDs: ["347264", "347274", "1; do shell script \"x\"", " 12 ", ""])
+        XCTAssertTrue(source.contains("{347264, 347274, 12}"), "only numeric ids survive: \(source)")
+        XCTAssertFalse(source.contains("do shell script"))
+        assertCompiles(source, "list with excludes")
+
+        let plain = tools.mailListInboxScript(accountName: nil, limit: 5, unreadOnly: true, excludeIDs: [])
+        XCTAssertFalse(plain.contains("id of every message"), "no id fetch when nothing is excluded")
+        assertCompiles(plain, "list without excludes")
+    }
+
     func testMCPToolErrorKeepsMessageOverGRPC() {
         let status = MCPToolError("AppleScript error: boom").makeGRPCStatus()
         XCTAssertEqual(status.code, .unknown)
