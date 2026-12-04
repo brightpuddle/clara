@@ -129,7 +129,7 @@ install-skills:
 		ln -s "$$(pwd)/$$skill" "$(HOME)/.agents/skills/$$name"; \
 	done
 
-## install-hooks: install assistant scripts
+## install-hooks: remove legacy agy hooks (workflow scripts live in their own repo, ADR 0012)
 install-hooks:
 	@./scripts/install_hooks.sh
 
