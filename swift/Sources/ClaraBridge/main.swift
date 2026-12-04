@@ -1380,66 +1380,136 @@ final class BridgeTools: NSObject, UNUserNotificationCenterDelegate, @unchecked 
         } else {
             script += "    set theInbox to inbox\n"
         }
+        script += "    if theInbox is missing value then return {}\n"
+        if unreadOnly {
+            // Read every flag in one Apple Event, then address messages by index. A lazy
+            // `whose read status is false` reference would re-run the predicate over the whole
+            // inbox for every property of every message (14s for 15 messages on a 5k inbox).
+            script += """
+                set flags to read status of every message of theInbox
+                set idxs to {}
+                set total to count of flags
+                repeat with i from 1 to total
+                    if (item i of flags) is false then
+                        set end of idxs to i
+                        if (count of idxs) >= \(limit) then exit repeat
+                    end if
+                end repeat
+
+            """
+        } else {
+            script += """
+                set total to count of messages of theInbox
+                set lastIdx to total
+                if lastIdx > \(limit) then set lastIdx to \(limit)
+                set idxs to {}
+                repeat with i from 1 to lastIdx
+                    set end of idxs to i
+                end repeat
+
+            """
+        }
         script += """
-            if theInbox is missing value then return {}
-            if \(unreadOnly) then
-                set theMessages to (every message of theInbox whose read status is false)
-                set msgCount to count of theMessages
-                set fetchCount to msgCount
-                if fetchCount > \(limit) then set fetchCount to \(limit)
-                set results to {}
-                if fetchCount > 0 then
-                    repeat with i from 1 to fetchCount
-                        set theMsg to item i of theMessages
-                        set end of results to {id:id of theMsg, message_id:message id of theMsg, subject:subject of theMsg, sender:sender of theMsg, date_received:date received of theMsg as string, read_status:read status of theMsg}
-                    end repeat
-                end if
-                return results
-            else
-                set theMessages to messages of theInbox
-                set msgCount to count of theMessages
-                set startIndex to msgCount - \(limit - 1)
-                if startIndex < 1 then set startIndex to 1
-                set results to {}
-                if msgCount > 0 then
-                    repeat with i from msgCount to startIndex by -1
-                        set theMsg to item i of theMessages
-                        set end of results to {id:id of theMsg, message_id:message id of theMsg, subject:subject of theMsg, sender:sender of theMsg, date_received:date received of theMsg as string, read_status:read status of theMsg}
-                    end repeat
-                end if
-                return results
-            end if
+            set results to {}
+            repeat with i in idxs
+                set theMsg to message i of theInbox
+                set end of results to {id:id of theMsg, message_id:message id of theMsg, subject:subject of theMsg, sender:sender of theMsg, date_received:date received of theMsg as string, read_status:read status of theMsg}
+            end repeat
+            return results
         end tell
         """
 
         return script
     }
 
-    private func mailGetMessage(_ args: [String: Any]) async throws -> [String: Any] {
-        try ensureMailAccess()
-        let messageID = try requiredString(args, "message_id")
-        let script = """
-        tell application "Mail"
-            set theMsg to missing value
+    /// AppleScript lines (to run inside `tell application "Mail"`) that set `theMsg` to the
+    /// message with the given id, or raise an error. Inboxes are tried first: scanning every
+    /// mailbox of every account first took longer than the client's tool timeout.
+    func mailLocateMessageScript(messageID: String) -> String {
+        return """
+        set theMsg to missing value
+        repeat with acc in accounts
+            try
+                set theMsg to (first message of (mailbox "Inbox" of acc) whose id is \(messageID))
+            end try
+            if theMsg is missing value then
+                try
+                    set theMsg to (first message of (mailbox "INBOX" of acc) whose id is \(messageID))
+                end try
+            end if
+            if theMsg is not missing value then exit repeat
+        end repeat
+        if theMsg is missing value then
             repeat with acc in accounts
                 repeat with mb in (every mailbox of acc)
                     try
                         set theMsg to (first message of mb whose id is \(messageID))
-                        if theMsg is not missing value then exit repeat
                     end try
+                    if theMsg is not missing value then exit repeat
                 end repeat
                 if theMsg is not missing value then exit repeat
             end repeat
-            if theMsg is missing value then
-                try
-                    set theMsg to (first message of inbox whose id is \(messageID))
-                end try
-            end if
-            if theMsg is missing value then error "Message \(messageID) not found"
+        end if
+        if theMsg is missing value then error "Message \(messageID) not found"
+
+        """
+    }
+
+    func mailGetMessageScript(messageID: String) -> String {
+        return "tell application \"Mail\"\n" + mailLocateMessageScript(messageID: messageID) + """
             return {id:id of theMsg, message_id:message id of theMsg, subject:subject of theMsg, sender:sender of theMsg, content:content of theMsg, date_received:date received of theMsg as string, read_status:read status of theMsg}
         end tell
         """
-        return try executeAppleScript(script) as? [String: Any] ?? [:]
+    }
+
+    func mailMoveScript(messageID: String, targetMailbox: String, accountName: String) -> String {
+        return """
+        tell application "Mail"
+            set targetMB to missing value
+            try
+                set theAcc to account "\(accountName)"
+                try
+                    set targetMB to mailbox "\(targetMailbox)" of theAcc
+                on error
+                    try
+                        set targetMB to (first mailbox of theAcc whose name is "\(targetMailbox)")
+                    end try
+                end try
+            on error
+                try
+                    set targetMB to mailbox "\(targetMailbox)"
+                end try
+            end try
+            if targetMB is missing value then error "Target mailbox \(targetMailbox) not found"
+
+        """ + mailLocateMessageScript(messageID: messageID) + """
+            set movedID to id of theMsg
+            move theMsg to targetMB
+            return {id:movedID, moved:true, target:"\(targetMailbox)"}
+        end tell
+        """
+    }
+
+    func mailFlagScript(messageID: String, flagged: Bool) -> String {
+        return "tell application \"Mail\"\n" + mailLocateMessageScript(messageID: messageID) + """
+            set flagged status of theMsg to \(flagged)
+            return {id:id of theMsg, flagged:\(flagged)}
+        end tell
+        """
+    }
+
+    func mailMarkReadScript(messageID: String, read: Bool) -> String {
+        return "tell application \"Mail\"\n" + mailLocateMessageScript(messageID: messageID) + """
+            set read status of theMsg to \(read)
+            return {id:id of theMsg, |read|:\(read)}
+        end tell
+        """
+    }
+
+    private func mailGetMessage(_ args: [String: Any]) async throws -> [String: Any] {
+        try ensureMailAccess()
+        let messageID = try requiredString(args, "message_id")
+        return try executeAppleScript(mailGetMessageScript(messageID: messageID)) as? [String: Any] ?? [:]
     }
 
     private func mailMove(_ args: [String: Any]) async throws -> [String: Any] {
@@ -1447,39 +1517,8 @@ final class BridgeTools: NSObject, UNUserNotificationCenterDelegate, @unchecked 
         let messageID = try requiredString(args, "message_id")
         let targetMailboxName = try requiredString(args, "target_mailbox")
         let accountName = try requiredString(args, "account_name")
-        let script = """
-        tell application "Mail"
-            set targetMB to missing value
-            try
-                set theAcc to account "\(accountName)"
-                try
-                    set targetMB to mailbox "\(targetMailboxName)" of theAcc
-                on error
-                    try
-                        set targetMB to (first mailbox of theAcc whose name is "\(targetMailboxName)")
-                    end try
-                end try
-            on error
-                try
-                    set targetMB to mailbox "\(targetMailboxName)"
-                end try
-            end try
-            if targetMB is missing value then error "Target mailbox \(targetMailboxName) not found"
-
-            repeat with acc in accounts
-                repeat with mb in (every mailbox of acc)
-                    try
-                        set theMsg to (first message of mb whose id is \(messageID))
-                        if theMsg is not missing value then
-                            move theMsg to targetMB
-                            return {id:id of theMsg, moved:true, target:"\(targetMailboxName)"}
-                        end if
-                    end try
-                end repeat
-            end repeat
-            error "Message \(messageID) not found"
-        end tell
-        """
+        let script = mailMoveScript(
+            messageID: messageID, targetMailbox: targetMailboxName, accountName: accountName)
         return try executeAppleScript(script) as? [String: Any] ?? [:]
     }
 
@@ -1487,22 +1526,7 @@ final class BridgeTools: NSObject, UNUserNotificationCenterDelegate, @unchecked 
         try ensureMailAccess()
         let messageID = try requiredString(args, "message_id")
         let flagged = optionalBool(args, "flagged") ?? false
-        let script = """
-        tell application "Mail"
-            repeat with acc in accounts
-                repeat with mb in (every mailbox of acc)
-                    try
-                        set theMsg to (first message of mb whose id is \(messageID))
-                        if theMsg is not missing value then
-                            set flagged status of theMsg to \(flagged)
-                            return {id:id of theMsg, flagged:\(flagged)}
-                        end if
-                    end try
-                end repeat
-            end repeat
-            error "Message \(messageID) not found"
-        end tell
-        """
+        let script = mailFlagScript(messageID: messageID, flagged: flagged)
         return try executeAppleScript(script) as? [String: Any] ?? [:]
     }
 
@@ -1510,22 +1534,7 @@ final class BridgeTools: NSObject, UNUserNotificationCenterDelegate, @unchecked 
         try ensureMailAccess()
         let messageID = try requiredString(args, "message_id")
         let read = optionalBool(args, "read") ?? false
-        let script = """
-        tell application "Mail"
-            repeat with acc in accounts
-                repeat with mb in (every mailbox of acc)
-                    try
-                        set theMsg to (first message of mb whose id is \(messageID))
-                        if theMsg is not missing value then
-                            set read status of theMsg to \(read)
-                            return {id:id of theMsg, read:\(read)}
-                        end if
-                    end try
-                end repeat
-            end repeat
-            error "Message \(messageID) not found"
-        end tell
-        """
+        let script = mailMarkReadScript(messageID: messageID, read: read)
         return try executeAppleScript(script) as? [String: Any] ?? [:]
     }
 
@@ -1587,21 +1596,9 @@ final class BridgeTools: NSObject, UNUserNotificationCenterDelegate, @unchecked 
     /// `first message of every mailbox of every account whose id is N` returns nested lists of
     /// missing values and fails with -1728 when `id of` is read from it.
     func mailDeleteScript(messageID: String) -> String {
-        return """
-        tell application "Mail"
-            set theMessage to missing value
-            repeat with acc in accounts
-                repeat with mb in (every mailbox of acc)
-                    try
-                        set theMessage to (first message of mb whose id is \(messageID))
-                        if theMessage is not missing value then exit repeat
-                    end try
-                end repeat
-                if theMessage is not missing value then exit repeat
-            end repeat
-            if theMessage is missing value then error "Message \(messageID) not found"
-            set deletedID to id of theMessage
-            delete theMessage
+        return "tell application \"Mail\"\n" + mailLocateMessageScript(messageID: messageID) + """
+            set deletedID to id of theMsg
+            delete theMsg
             return {id:deletedID, deleted:true}
         end tell
         """

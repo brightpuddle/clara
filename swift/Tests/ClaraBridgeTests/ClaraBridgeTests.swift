@@ -85,6 +85,44 @@ final class ClaraBridgeTests: XCTestCase {
         XCTAssertNil(error, "compile failed: \(String(describing: error))")
     }
 
+    private func assertCompiles(_ source: String, _ label: String, file: StaticString = #filePath, line: UInt = #line) {
+        guard let script = NSAppleScript(source: "with timeout of 30 seconds\n\(source)\nend timeout") else {
+            XCTFail("could not create script for \(label)", file: file, line: line)
+            return
+        }
+        var error: NSDictionary?
+        script.compileAndReturnError(&error)
+        XCTAssertNil(error, "compile failed for \(label): \(String(describing: error))", file: file, line: line)
+    }
+
+    func testMailMessageScriptsCompileAndSearchInboxFirst() {
+        let tools = BridgeTools()
+        let scripts: [(String, String)] = [
+            ("get", tools.mailGetMessageScript(messageID: "42")),
+            ("move", tools.mailMoveScript(messageID: "42", targetMailbox: "Archive", accountName: "Exchange")),
+            ("flag", tools.mailFlagScript(messageID: "42", flagged: true)),
+            ("markRead", tools.mailMarkReadScript(messageID: "42", read: true)),
+            ("delete", tools.mailDeleteScript(messageID: "42")),
+        ]
+        for (label, source) in scripts {
+            assertCompiles(source, label)
+            let inbox = source.range(of: "mailbox \"Inbox\" of acc")
+            let scan = source.range(of: "every mailbox of acc")
+            XCTAssertNotNil(inbox, "\(label) should look in Inbox first")
+            if let inbox, let scan {
+                XCTAssertTrue(inbox.lowerBound < scan.lowerBound, "\(label) scans all mailboxes before Inbox")
+            }
+        }
+    }
+
+    func testMailListInboxUnreadDoesNotUseLazyWhoseReference() {
+        let tools = BridgeTools()
+        let unread = tools.mailListInboxScript(accountName: "Exchange", limit: 15, unreadOnly: true)
+        XCTAssertFalse(unread.contains("whose read status"), "lazy predicate is re-evaluated per property")
+        XCTAssertTrue(unread.contains("read status of every message of theInbox"))
+        XCTAssertTrue(unread.contains(">= 15"))
+    }
+
     func testMCPToolErrorKeepsMessageOverGRPC() {
         let status = MCPToolError("AppleScript error: boom").makeGRPCStatus()
         XCTAssertEqual(status.code, .unknown)
