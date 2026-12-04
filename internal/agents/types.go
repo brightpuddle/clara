@@ -247,6 +247,9 @@ type ToolCall struct {
 	Title     string   `json:"title,omitempty"`
 	Locations []string `json:"locations,omitempty"`
 	Status    string   `json:"status,omitempty"`
+	// Detail is a short human-readable view of the call's input (the command for shell
+	// tools, otherwise compact JSON), truncated. Empty when unknown.
+	Detail string `json:"detail,omitempty"`
 }
 
 type ToolUpdate struct {

@@ -98,7 +98,8 @@ type apiMessage struct {
 		Name  string `json:"name"`
 		Text  string `json:"text"`
 		State struct {
-			Status  string `json:"status"`
+			Status  string          `json:"status"`
+			Input   json.RawMessage `json:"input"`
 			Content []struct {
 				Text string `json:"text"`
 			} `json:"content"`
@@ -174,6 +175,7 @@ func (m *Mirror) mapMessage(ctx context.Context, id string, st *sessState, msg a
 				st.tools = append(st.tools, p.Name)
 				m.record(ctx, id, agents.TypeToolCall, agents.ToolCall{
 					CallID: p.ID, TurnID: turn, Name: p.Name, Status: "in_progress",
+					Detail: toolDetail(p.Name, p.State.Input),
 				})
 				summary := ""
 				if len(p.State.Content) > 0 {
@@ -226,6 +228,30 @@ func summarize(tools []string) agents.ToolsSummary {
 	}
 	s.Last = append(s.Last, last...)
 	return s
+}
+
+const detailMax = 200
+
+// toolDetail renders a tool call's input for humans: the command or path for the common
+// tools, otherwise the compact input JSON. Inputs are truncated.
+func toolDetail(name string, input json.RawMessage) string {
+	var fields map[string]any
+	if len(input) == 0 || json.Unmarshal(input, &fields) != nil {
+		return ""
+	}
+	for _, k := range []string{"command", "filePath", "path", "pattern", "url", "query"} {
+		if v, ok := fields[k].(string); ok && v != "" {
+			return truncate(v, detailMax)
+		}
+	}
+	if qs, ok := fields["questions"].([]any); ok && len(qs) > 0 {
+		if q, ok := qs[0].(map[string]any); ok {
+			if text, ok := q["question"].(string); ok && text != "" {
+				return truncate(text, detailMax)
+			}
+		}
+	}
+	return truncate(string(input), detailMax)
 }
 
 func truncate(s string, n int) string {

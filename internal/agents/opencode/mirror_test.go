@@ -542,7 +542,8 @@ func TestCatchUpMapsHistory(t *testing.T) {
 	if st := evs[4].Payload.(agents.SessionStatus); st.State != agents.StateRunning {
 		t.Fatalf("status after turn.started = %+v", st)
 	}
-	if tc := evs[5].Payload.(agents.ToolCall); tc.Name != "question" || tc.TurnID != spikeUserMsg {
+	if tc := evs[5].Payload.(agents.ToolCall); tc.Name != "question" || tc.TurnID != spikeUserMsg ||
+		tc.Detail != "Do you prefer red or blue?" {
 		t.Fatalf("tool.call = %+v", tc)
 	}
 	if tu := evs[6].Payload.(agents.ToolUpdate); tu.Status != "completed" {
@@ -990,5 +991,28 @@ func TestPromptFromClaraKeepsOriginAndTUIPromptDoesNot(t *testing.T) {
 	q := rec.of(agents.TypePromptQueued)
 	if len(q) != 1 || q[0].Payload.(agents.PromptQueued).Origin != "discord:c1:m1" {
 		t.Fatalf("queued = %+v", q)
+	}
+}
+
+func TestToolDetail(t *testing.T) {
+	cases := []struct {
+		name, input, want string
+	}{
+		{"shell", `{"command":"clara run list -n 100","description":"x"}`, "clara run list -n 100"},
+		{"bash", `{"command":"ls"}`, "ls"},
+		{"read", `{"filePath":"/a/b.ts"}`, "/a/b.ts"},
+		{"question", `{"questions":[{"question":"q?"}]}`, "q?"},
+		{"other", `{"a":1}`, `{"a":1}`},
+		{"shell", ``, ""},
+		{"shell", `not json`, ""},
+	}
+	for _, c := range cases {
+		if got := toolDetail(c.name, json.RawMessage(c.input)); got != c.want {
+			t.Errorf("toolDetail(%s, %s) = %q, want %q", c.name, c.input, got, c.want)
+		}
+	}
+	long := `{"command":"` + strings.Repeat("a", 500) + `"}`
+	if got := toolDetail("shell", json.RawMessage(long)); len(got) > 203 {
+		t.Errorf("detail not truncated: %d bytes", len(got))
 	}
 }
