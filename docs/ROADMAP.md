@@ -150,10 +150,10 @@ Prerequisite for I: scripts must be editable under version control and free of s
       (Eve's daemon dates from Nov 12, Sophia's from Nov 17) and confirm.
 - [x] S7 Reboot Eve untouched: tested. A fresh login makes the keychain ask for explicit
       approval of the secrets; accepted (one user, host rarely reloads). See ADR 0012.
-- [~] S10 Secrets move from the keychain to flat files (ADR 0013): `${secret:op-*}` read from
-      `~/.local/share/clara/secrets` (0400), written by `~/bin/cp-passwords`. Code, config and
-      docs are done; remaining: run `cp-passwords` on each host, `make install-clara`, restart
-      the daemon, `clara secrets check` clean on both hosts. Supersedes S1/S7 keychain behaviour.
+- [x] S10 Secrets moved from the keychain to flat files (ADR 0013, 2026-12-04): `${secret:op-*}`
+      read from `~/.local/share/clara/secrets` (0400), written by `~/bin/cp-passwords`.
+      `clara secrets check` is clean on Eve, including over SSH. Sophia still needs
+      `cp-passwords`, install and restart (tracked under S6). Supersedes S1/S7 keychain behaviour.
 - [ ] S8 Finish rotating tokens exposed in the old plaintext config; delete stale copies.
 - [x] S9 `clara mcp add/remove` edit only the owning YAML file (new entries go to
       `conf.d/host.yaml`); the merged config is never written back, so references, comments and
@@ -168,6 +168,9 @@ relayed from session events; the transcript is visible in every opencode client.
 agy-as-chat-backend tasks (T3-T5) in the 2026-12-01 ACP plan; ACP stays for batch `llm` use.
 
 - [x] J0 Router quick fixes: ack, per-tool and heartbeat progress, Qwen parser, no raw markup.
+      Also: deterministic "why is <trigger> failing?" fast path (latest failed run from the audit
+      DB). Finding: the local MLX model flails on open-ended diagnosis (10 turns of guessed
+      `shell.run`, even a stray `chmod`), which is the case for J3-J5, not more router patching.
 - [ ] J1 Spike one room end to end; J2 event relay worker with cursor (also closes A2).
 - [ ] J3 Chat tool allowlist / prompt-injection policy (gate for J4).
 - [ ] J4 Switch free-form chat to sessions, gateway loop as fallback; J5 alert context seeding.
@@ -210,8 +213,7 @@ ADRs) so agents are guided correctly.
 
 1. B0 spike items, then B1 adapter, then B2 mirror check. (Done.)
 2. B3 picker, A1/A5, and C1 mail triage go-live. (Done; Track S done alongside.)
-3. S6, S8 and S10 (finish the secrets cut-over; S10 unblocks `clara` over SSH and the chat
-   router), then J1-J3 (opencode-backed chat), then I1-I2 (receipts and health), starting with
+3. S6 and S8 (finish the secrets cut-over; S10 is done on Eve), then J1-J3 (opencode-backed chat), then I1-I2 (receipts and health), starting with
    mail triage.
 4. H0 (eval set) can run any time; H1+ after I1 so run history has receipts.
 5. A2-A4 and D as dogfooding surfaces issues; C2-C5 (I3 folds into C4), then E.
